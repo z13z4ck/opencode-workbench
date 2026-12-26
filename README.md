@@ -89,6 +89,17 @@ The vendored [icm-architect](https://github.com/RinDig/icm-architect) skill (MIT
 
 ## Configuration
 
+### Suggested model routing
+
+| Slot | Suggested model | Effort |
+| --- | --- | --- |
+| `feature-builder` | DeepSeek V4.1 Flash 1214 | `high` |
+| `feature-builder-sonnet` | DeepSeek V4.1 Flash 1214 | `low` |
+| `feature-builder-deep` | DeepSeek V4.1 Flash 1214 | `max` |
+| `workbench-advisor` | Kimi K3.1 Pro | `high` |
+
+The local configuration uses these models through Venice AI; the block below shows the exact `provider/model#variant` IDs.
+
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
@@ -100,12 +111,6 @@ The vendored [icm-architect](https://github.com/RinDig/icm-architect) skill (MIT
           "mode": "advisory", // advisory | required | off
           "role": "read-only", // read-only | full
           "model": "venice/obliteratus-kimi-k3-1-pro#high",
-          "models": {
-            "review": "venice/obliteratus-kimi-k3-1-pro#high",
-            "plan": "venice/obliteratus-kimi-k3-1-pro#high",
-            "triage": "venice/deepseek-v4-1-flash-1214-unrestricted#high",
-            "fix": "venice/deepseek-v4-1-flash-1214-unrestricted#high",
-          },
           "fallbacks": [],
           "redactSecrets": true,
           "maxContextChars": 48000,
@@ -117,9 +122,9 @@ The vendored [icm-architect](https://github.com/RinDig/icm-architect) skill (MIT
           // "base": "main",
         },
         "models": {
-          "worker": "venice/obliteratus-kimi-k3-1-pro#high",
+          "worker": "venice/deepseek-v4-1-flash-1214-unrestricted#high",
           "worker_sonnet": "venice/deepseek-v4-1-flash-1214-unrestricted#low",
-          "worker_deep": "venice/obliteratus-kimi-k3-1-pro#max",
+          "worker_deep": "venice/deepseek-v4-1-flash-1214-unrestricted#max",
           "advisor": "venice/obliteratus-kimi-k3-1-pro#high",
         },
         "icm": { "enabled": true },
