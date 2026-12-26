@@ -32,7 +32,7 @@ Or use a local checkout in `~/.config/opencode/opencode.jsonc` or project `.open
 }
 ```
 
-Run `npm install && npm run build` after changing files under `src/` when using a local checkout.
+Run `npm install && npm run compile` after changing files under `src/` when using a local checkout.
 
 ## What you get
 
@@ -158,7 +158,7 @@ The local configuration uses these models through Venice AI; the block below sho
 npm install
 npm test          # builds and runs unit + integration tests
 npm run typecheck
-npm run build
+npm run compile
 ```
 
 See `src/tests/plugin.test.ts` for registration, advisor routing/redaction, feature dispatch/gate and hook tests.
