@@ -1,0 +1,54 @@
+{
+  "name": "opencode-workbench",
+  "version": "0.1.0",
+  "description": "OpenCode workbench plugin: background feature workers in isolated worktrees, a fresh-context advisor with policy and report gating, and the ICM Architect skill.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Aziz",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/z13z4ck/opencode-workbench.git"
+  },
+  "homepage": "https://github.com/z13z4ck/opencode-workbench#readme",
+  "bugs": {
+    "url": "https://github.com/z13z4ck/opencode-workbench/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "feature-crew",
+    "workers",
+    "advisor",
+    "worktree",
+    "icm",
+    "icm-architect"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "prepublishOnly": "npm run test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
