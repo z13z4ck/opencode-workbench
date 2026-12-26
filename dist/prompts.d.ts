@@ -30,6 +30,7 @@ export declare function buildWorkerPrompt(input: {
     logDir: string;
 }): string;
 export declare function buildPolicyInjection(config: WorkbenchConfig): string;
+export declare function buildStopAuditMessage(files: string[]): string;
 export interface StatusWorker {
     slug: string;
     tier: string;

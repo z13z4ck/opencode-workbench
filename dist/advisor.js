@@ -1,4 +1,4 @@
-import { clearEdits, extractLastAssistant, recordConsult, markConsulted } from "./feature.js";
+import { clearEdits, extractLastAssistant, recordConsult } from "./feature.js";
 import { modelLabel, parseModel, resolveAdvisorChain } from "./models.js";
 import { buildAdvisorPrompt } from "./prompts.js";
 import { clampText, redactSecrets } from "./redact.js";
@@ -71,7 +71,6 @@ export async function consultAdvisor(ctx, config, callerSessionID, input) {
             const parsed = parseModel(assistant.model);
             const actual = parsed ? modelLabel(parsed) : requested;
             await recordConsult(ctx, kind, actual, true);
-            await markConsulted(ctx, callerSessionID);
             await clearEdits(ctx, callerSessionID);
             const text = /(^|\n)MODEL:/i.test(assistant.text) ? assistant.text : `MODEL: ${actual}\n${assistant.text}`;
             return {

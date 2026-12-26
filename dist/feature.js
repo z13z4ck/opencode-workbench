@@ -7,7 +7,15 @@ import { buildWorkerPrompt } from "./prompts.js";
 const WORKERS_KEY = "workbench:workers";
 const STATS_KEY = "workbench:stats";
 const EDITS_KEY = "workbench:edits";
-const CONSULTS_KEY = "workbench:consults";
+const AUDIT_KEY = "workbench:audit";
+const storageLocks = new WeakMap();
+/** Serialize read-modify-write storage updates per plugin context. */
+async function withStorageLock(ctx, update) {
+    const previous = storageLocks.get(ctx) ?? Promise.resolve();
+    const run = previous.then(update, update);
+    storageLocks.set(ctx, run.then(() => undefined, () => undefined));
+    return run;
+}
 const monitors = new Set();
 export function runProcess(command, args, cwd, timeoutMs = 30_000) {
     return new Promise((resolve) => {
@@ -114,46 +122,88 @@ export async function recordConsult(ctx, kind, model, ok) {
         stats.lastConsult = { at: Date.now(), kind, model, ok };
     });
 }
-export async function markConsulted(ctx, sessionID) {
-    if (!sessionID)
-        return;
-    const raw = await ctx.storage.get(CONSULTS_KEY);
-    const map = raw && typeof raw === "object" ? { ...raw } : {};
-    map[sessionID] = true;
-    await ctx.storage.set(CONSULTS_KEY, map);
-}
 export async function readEditedFiles(ctx) {
     const raw = await ctx.storage.get(EDITS_KEY);
     return raw && typeof raw === "object" ? raw : {};
 }
-export async function recordEdit(ctx, sessionID, file) {
-    if (!sessionID || !file)
-        return;
-    const edits = await readEditedFiles(ctx);
-    const set = new Set(edits[sessionID] ?? []);
-    set.add(file);
-    edits[sessionID] = [...set];
-    await ctx.storage.set(EDITS_KEY, edits);
+function isCountableEdit(file) {
+    const normalized = file.replaceAll("\\", "/").trim();
+    if (!normalized)
+        return false;
+    return (normalized !== ".git" &&
+        !normalized.startsWith(".git/") &&
+        !normalized.includes("/.git/") &&
+        !normalized.endsWith("/.git"));
+}
+export function recordEdit(ctx, sessionID, file) {
+    if (!sessionID || !file || !isCountableEdit(file))
+        return Promise.resolve();
+    const normalized = file.trim();
+    return withStorageLock(ctx, async () => {
+        const edits = await readEditedFiles(ctx);
+        const current = edits[sessionID] ?? [];
+        if (current.includes(normalized))
+            return;
+        edits[sessionID] = [...current, normalized];
+        await ctx.storage.set(EDITS_KEY, edits);
+    });
 }
 export async function unreviewedEdits(ctx) {
     const edits = await readEditedFiles(ctx);
     return Object.fromEntries(Object.entries(edits).filter(([, files]) => files.length > 0).map(([session, files]) => [session, files.length]));
 }
-export async function clearEdits(ctx, sessionID) {
-    if (!sessionID)
-        return;
-    const edits = await readEditedFiles(ctx);
-    if (!(sessionID in edits))
-        return;
-    delete edits[sessionID];
-    await ctx.storage.set(EDITS_KEY, edits);
+async function readAuditState(ctx) {
+    const raw = await ctx.storage.get(AUDIT_KEY);
+    return raw && typeof raw === "object" ? raw : {};
 }
-export async function activeConsulted(ctx, sessionID) {
+/** Successful consultation: the pending change set is reviewed and the turn's stop-audit re-arms. */
+export function clearEdits(ctx, sessionID) {
     if (!sessionID)
-        return false;
-    const raw = await ctx.storage.get(CONSULTS_KEY);
-    const map = raw && typeof raw === "object" ? raw : {};
-    return map[sessionID] === true;
+        return Promise.resolve();
+    return withStorageLock(ctx, async () => {
+        const edits = await readEditedFiles(ctx);
+        if (sessionID in edits) {
+            delete edits[sessionID];
+            await ctx.storage.set(EDITS_KEY, edits);
+        }
+        const audit = await readAuditState(ctx);
+        if (sessionID in audit) {
+            delete audit[sessionID];
+            await ctx.storage.set(AUDIT_KEY, audit);
+        }
+    });
+}
+/**
+ * Atomically claim this turn's stop-audit hold: returns the pending files when the session has
+ * at least `threshold` unreviewed edits and was not held yet this turn, marking it held.
+ */
+export function claimStopAudit(ctx, sessionID, threshold) {
+    if (!sessionID || threshold <= 0)
+        return Promise.resolve(undefined);
+    return withStorageLock(ctx, async () => {
+        const audit = await readAuditState(ctx);
+        if (audit[sessionID] === true)
+            return undefined;
+        const edits = await readEditedFiles(ctx);
+        const files = edits[sessionID] ?? [];
+        if (files.length < threshold)
+            return undefined;
+        audit[sessionID] = true;
+        await ctx.storage.set(AUDIT_KEY, audit);
+        return files;
+    });
+}
+/** A new real user prompt starts a new turn, so the stop-audit may hold once again. */
+export function clearAuditNudged(ctx, sessionID) {
+    if (!sessionID)
+        return Promise.resolve();
+    return withStorageLock(ctx, async () => {
+        const audit = await readAuditState(ctx);
+        if (!(sessionID in audit))
+            return;
+        delete audit[sessionID];
+        await ctx.storage.set(AUDIT_KEY, audit);
+    });
 }
 export function extractLastAssistant(messages) {
     if (!Array.isArray(messages))

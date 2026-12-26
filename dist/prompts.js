@@ -204,6 +204,17 @@ export function buildPolicyInjection(config) {
     }
     return lines.join("\n");
 }
+export function buildStopAuditMessage(files) {
+    const shown = files.slice(0, 12).map((file) => `- ${file}`);
+    if (files.length > 12)
+        shown.push(`- ... and ${files.length - 12} more`);
+    return [
+        `[opencode-workbench stop-audit] This turn edited ${files.length} files with no advisor consultation:`,
+        ...shown,
+        "",
+        "Before finishing, run workbench_advisor with kind: review for one verification review of the change set: give it the goal, the exact files changed, and ask it to check the change set for defects, missed cases and anything the user should know. Quote its MODEL, VERDICT and RISKS lines word for word, check every point against the code, fix what holds, then finish. This hold fires once per turn.",
+    ].join("\n");
+}
 export function buildStatusText(config, info) {
     const lines = ["# opencode-workbench status", ""];
     lines.push(`- Advisor: ${config.advisor.enabled ? config.advisor.mode : "off"} (role: ${config.advisor.role}, redactSecrets: ${config.advisor.redactSecrets})`);

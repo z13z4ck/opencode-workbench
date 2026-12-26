@@ -49,12 +49,18 @@ export interface Stats {
 export declare function readStats(ctx: Ctx): Promise<Stats>;
 export declare function updateStats(ctx: Ctx, update: (stats: Stats) => void): Promise<Stats>;
 export declare function recordConsult(ctx: Ctx, kind: string, model: string, ok: boolean): Promise<void>;
-export declare function markConsulted(ctx: Ctx, sessionID: string | undefined): Promise<void>;
 export declare function readEditedFiles(ctx: Ctx): Promise<Record<string, string[]>>;
 export declare function recordEdit(ctx: Ctx, sessionID: string | undefined, file: string | undefined): Promise<void>;
 export declare function unreviewedEdits(ctx: Ctx): Promise<Record<string, number>>;
+/** Successful consultation: the pending change set is reviewed and the turn's stop-audit re-arms. */
 export declare function clearEdits(ctx: Ctx, sessionID: string | undefined): Promise<void>;
-export declare function activeConsulted(ctx: Ctx, sessionID: string | undefined): Promise<boolean>;
+/**
+ * Atomically claim this turn's stop-audit hold: returns the pending files when the session has
+ * at least `threshold` unreviewed edits and was not held yet this turn, marking it held.
+ */
+export declare function claimStopAudit(ctx: Ctx, sessionID: string | undefined, threshold: number): Promise<string[] | undefined>;
+/** A new real user prompt starts a new turn, so the stop-audit may hold once again. */
+export declare function clearAuditNudged(ctx: Ctx, sessionID: string | undefined): Promise<void>;
 export interface AssistantMessage {
     text: string;
     model?: unknown;

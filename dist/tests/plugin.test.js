@@ -230,7 +230,9 @@ test("plugin registers feature workers, advisor, commands, tools and the ICM ski
             assert.ok(state.commands.has(name), `missing command ${name}`);
         }
         assert.ok(state.hooks.context);
-        assert.ok(state.hooks.compaction);
+        assert.ok(state.hooks.prompt);
+        assert.ok(state.hooks["experimental.idle"]);
+        assert.equal(state.hooks.compaction, undefined);
         assert.ok(state.toolHooks["execute.after"]);
     }
     finally {
@@ -372,6 +374,210 @@ test("context hook injects policy for main sessions but not advisor or workers",
         const advisorEvent = { agent: "workbench-advisor", sessionID: "s3", system: [] };
         await hook(advisorEvent);
         assert.equal(advisorEvent.system.length, 0);
+    }
+    finally {
+        await fs.rm(dir, { recursive: true, force: true });
+    }
+});
+async function simulatedEdit(state, sessionID, file, agent = "build", tool = "edit") {
+    await state.toolHooks["execute.after"]({
+        status: "completed",
+        tool,
+        input: { path: file },
+        sessionID,
+        agent,
+    });
+}
+async function contextTexts(state, sessionID, agent = "build") {
+    const event = { agent, sessionID, system: [] };
+    await state.hooks.context(event);
+    return event.system.map((part) => String(part.text));
+}
+test("edit tracking counts distinct files, ignores .git and the advisor, and serializes parallel updates", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-edits-"));
+    try {
+        const { state } = await load({}, dir);
+        const files = Array.from({ length: 20 }, (_, index) => `/repo/src/file-${index}.ts`);
+        await Promise.all(files.map((file) => simulatedEdit(state, "s_parallel", file)));
+        const edits = state.storage.get("workbench:edits");
+        assert.equal(edits.s_parallel.length, 20);
+        await simulatedEdit(state, "s_parallel", "/repo/src/file-0.ts");
+        await simulatedEdit(state, "s_parallel", "/repo/.git/index");
+        await simulatedEdit(state, "s_parallel", "/repo/src/ignored.ts", "workbench-advisor");
+        await simulatedEdit(state, "s_parallel", "/repo/src/ignored-read.ts", "build", "read");
+        await state.toolHooks["execute.after"]({
+            status: "error",
+            tool: "edit",
+            input: { path: "/repo/src/failed.ts" },
+            sessionID: "s_parallel",
+            agent: "build",
+        });
+        const after = state.storage.get("workbench:edits");
+        assert.equal(after.s_parallel.length, 20);
+        assert.equal(after.s_parallel.includes("/repo/.git/index"), false);
+        state.sessions.set("s_worker", { id: "s_worker", location: { directory: "/wt" } });
+        await simulatedEdit(state, "s_worker", "src/worker.ts", "feature-builder");
+        const workerEdits = state.storage.get("workbench:edits");
+        assert.deepEqual(workerEdits.s_worker, ["/wt/src/worker.ts"]);
+        // Relative, ./.. and absolute spellings of the same file count once.
+        await simulatedEdit(state, "s_alias", "src/alias.ts");
+        await simulatedEdit(state, "s_alias", path.join(dir, "src", "alias.ts"));
+        await simulatedEdit(state, "s_alias", "./src/../src/alias.ts");
+        const aliasEdits = state.storage.get("workbench:edits");
+        assert.deepEqual(aliasEdits.s_alias, [path.join(dir, "src", "alias.ts")]);
+    }
+    finally {
+        await fs.rm(dir, { recursive: true, force: true });
+    }
+});
+test("patch tool edits are tracked for every file from result metadata or patchText", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-patch-"));
+    try {
+        const { state } = await load({}, dir);
+        const patchText = [
+            "*** Begin Patch",
+            "*** Add File: src/one.ts",
+            "+export const one = 1",
+            "*** Update File: src/two.ts",
+            "@@",
+            "-a",
+            "+b",
+            "*** Update File: src/old.ts",
+            "*** Move to: src/new.ts",
+            "*** End Patch",
+        ].join("\n");
+        await state.toolHooks["execute.after"]({
+            status: "completed",
+            tool: "patch",
+            input: { patchText },
+            result: { content: [], metadata: { files: [{ file: "src/one.ts" }, { file: "src/two.ts" }, { file: "src/new.ts" }] } },
+            sessionID: "s_patch",
+            agent: "build",
+        });
+        const edits = state.storage.get("workbench:edits");
+        assert.deepEqual([...edits.s_patch].sort(), ["src/one.ts", "src/two.ts", "src/old.ts", "src/new.ts"].map((file) => path.join(dir, file)).sort());
+        // The legacy apply_patch alias without result metadata still parses patchText.
+        await state.toolHooks["execute.after"]({
+            status: "completed",
+            tool: "apply_patch",
+            input: { patchText: "*** Begin Patch\n*** Delete File: src/gone.ts\n*** End Patch\n" },
+            result: { content: [] },
+            sessionID: "s_patch_alias",
+            agent: "build",
+        });
+        const aliasEdits = state.storage.get("workbench:edits");
+        assert.deepEqual(aliasEdits.s_patch_alias, [path.join(dir, "src/gone.ts")]);
+    }
+    finally {
+        await fs.rm(dir, { recursive: true, force: true });
+    }
+});
+test("review reminder clears on a successful consultation and re-arms after new edits", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-reminder-"));
+    const okDir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-reminder-ok-"));
+    try {
+        // Configured advisor fails on every model: pending edits and the reminder must survive.
+        const { state } = await load({ advisor: { model: "bad/advisor" } }, dir, { failModels: ["advisor"] });
+        for (let i = 0; i < 4; i++)
+            await simulatedEdit(state, "s_main", `/repo/src/a${i}.ts`);
+        assert.ok((await contextTexts(state, "s_main")).some((text) => text.includes("[opencode-workbench review reminder]")));
+        const failed = await state.tools
+            .get("workbench_advisor")
+            .execute({ question: "review" }, { sessionID: "s_main", signal: new AbortController().signal });
+        assert.ok(failed.content.includes("failed"));
+        assert.equal(state.storage.get("workbench:edits")?.s_main?.length, 4);
+        // The execute.after hook must not treat an advisor tool call as a consultation by itself.
+        await state.toolHooks["execute.after"]({
+            status: "completed",
+            tool: "workbench_advisor",
+            input: { question: "review" },
+            sessionID: "s_main",
+            agent: "build",
+        });
+        assert.equal(state.storage.get("workbench:edits")?.s_main?.length, 4);
+        assert.ok((await contextTexts(state, "s_main")).some((text) => text.includes("[opencode-workbench review reminder]")));
+        // A successful consultation clears the reviewed edits; later edits arm the reminder again.
+        const { state: okState } = await load({}, okDir);
+        for (let i = 0; i < 4; i++)
+            await simulatedEdit(okState, "s_new", `/repo/src/b${i}.ts`);
+        assert.ok((await contextTexts(okState, "s_new")).some((text) => text.includes("[opencode-workbench review reminder]")));
+        const answered = await okState.tools
+            .get("workbench_advisor")
+            .execute({ question: "review now" }, { sessionID: "s_new", signal: new AbortController().signal });
+        assert.ok(answered.content.includes("VERDICT: Proceed"));
+        assert.equal(okState.storage.get("workbench:edits")?.s_new, undefined);
+        assert.equal((await contextTexts(okState, "s_new")).some((text) => text.includes("[opencode-workbench review reminder]")), false);
+        for (let i = 0; i < 4; i++)
+            await simulatedEdit(okState, "s_new", `/repo/src/c${i}.ts`);
+        assert.ok((await contextTexts(okState, "s_new")).some((text) => text.includes("[opencode-workbench review reminder]")));
+    }
+    finally {
+        await fs.rm(dir, { recursive: true, force: true });
+        await fs.rm(okDir, { recursive: true, force: true });
+    }
+});
+test("stop audit holds the turn once per turn at idle, skips background work, and re-arms on a real prompt", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-audit-"));
+    try {
+        const { state } = await load({ feature: { fileThreshold: 4 } }, dir);
+        for (let i = 0; i < 4; i++)
+            await simulatedEdit(state, "s_stop", `/repo/src/d${i}.ts`);
+        await state.hooks["experimental.idle"]({
+            sessionID: "s_stop",
+            background: [{ kind: "shell", sessionID: "s_stop", shellID: "sh1", command: "sleep 1" }],
+        });
+        assert.equal(state.synthetic.length, 0);
+        // A descendant's background job wakes the descendant, not this session, so it must not suppress the hold.
+        await state.hooks["experimental.idle"]({
+            sessionID: "s_stop",
+            background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh2", command: "sleep 1" }],
+        });
+        assert.equal(state.synthetic.length, 1);
+        assert.equal(state.synthetic[0].sessionID, "s_stop");
+        assert.ok(state.synthetic[0].text.includes("[opencode-workbench stop-audit]"));
+        assert.ok(state.synthetic[0].text.includes("/repo/src/d0.ts"));
+        assert.ok(state.synthetic[0].text.includes("workbench_advisor"));
+        assert.equal(state.synthetic[0].metadata?.kind, "stop-audit");
+        await state.hooks["experimental.idle"]({ sessionID: "s_stop", background: [] });
+        assert.equal(state.synthetic.length, 1);
+        await state.hooks.prompt({ sessionID: "s_stop", prompt: { text: "next task" } });
+        await state.hooks["experimental.idle"]({ sessionID: "s_stop", background: [] });
+        assert.equal(state.synthetic.length, 2);
+        // A successful consultation clears the edits and re-arms the hold in the same turn.
+        await state.tools.get("workbench_advisor").execute({ question: "review" }, { sessionID: "s_stop", signal: new AbortController().signal });
+        assert.equal((state.storage.get("workbench:edits") ?? {}).s_stop, undefined);
+        for (let i = 0; i < 4; i++)
+            await simulatedEdit(state, "s_stop", `/repo/src/e${i}.ts`);
+        assert.equal(state.synthetic.length, 2);
+        await state.hooks["experimental.idle"]({ sessionID: "s_stop", background: [] });
+        assert.equal(state.synthetic.length, 3);
+        // Worker sessions are held too; sessions with fewer than the threshold files are not.
+        for (let i = 0; i < 4; i++)
+            await simulatedEdit(state, "s_worker", `/wt/src/w${i}.ts`, "feature-builder");
+        await state.hooks["experimental.idle"]({ sessionID: "s_worker", background: [] });
+        assert.equal(state.synthetic.length, 4);
+        for (let i = 0; i < 3; i++)
+            await simulatedEdit(state, "s_small", `/repo/src/f${i}.ts`);
+        await state.hooks["experimental.idle"]({ sessionID: "s_small", background: [] });
+        assert.equal(state.synthetic.length, 4);
+    }
+    finally {
+        await fs.rm(dir, { recursive: true, force: true });
+    }
+});
+test("stop audit claims the hold atomically across concurrent idle deliveries", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-audit-race-"));
+    try {
+        const { state } = await load({ feature: { fileThreshold: 4 } }, dir);
+        for (let i = 0; i < 4; i++)
+            await simulatedEdit(state, "s_race", `/repo/src/r${i}.ts`);
+        await Promise.all([
+            state.hooks["experimental.idle"]({ sessionID: "s_race", background: [] }),
+            state.hooks["experimental.idle"]({ sessionID: "s_race", background: [] }),
+            state.hooks["experimental.idle"]({ sessionID: "s_race", background: [] }),
+        ]);
+        assert.equal(state.synthetic.length, 1);
+        assert.equal(state.synthetic[0].sessionID, "s_race");
     }
     finally {
         await fs.rm(dir, { recursive: true, force: true });

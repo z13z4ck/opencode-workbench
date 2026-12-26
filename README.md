@@ -70,7 +70,7 @@ The `workbench_advisor` tool creates an advisor child session, waits for its rep
 4. `advisor.fallbacks` in order
 5. if none are configured, the session/inherited default model
 
-Policy is injected into main sessions and after compaction. The plugin tracks distinct files edited through `edit`, `write`, `patch` and `apply_patch`; after the configured threshold (`feature.fileThreshold`, default 4) with no advisor consultation in that session, the next request gets a review reminder. A successful `workbench_advisor` call clears the pending edits for that session. This is a soft reminder, not a hard stop hook: OpenCode V2 has no `Stop` hook equivalent to Claude Code's.
+Policy is injected into main sessions on each model request through the `context` hook. The plugin tracks distinct files edited through `edit`, `write`, `patch` and `apply_patch`; after the configured threshold (`feature.fileThreshold`, default 4) with no successful advisor consultation in that session, each request gets a review reminder. When a session goes idle with unreviewed edits (`experimental.idle` hook, no background work running), it is held once for that turn with a synthetic message asking for a verification review through `workbench_advisor (kind: review)`. A successful `workbench_advisor` call clears the pending edits and re-arms the hold; a failed call does not. A new user prompt (`prompt` hook) also re-arms the once-per-turn hold.
 
 ### ICM Architect
 
@@ -148,7 +148,7 @@ The local configuration uses these models through Venice AI; the block below sho
 
 - Worktrees live under `<repo>/.opencode/worktrees/<slug>` and contain tracked files only; untracked project config/dependencies are not copied. Make sure the plugin is configured globally (`~/.config/opencode/opencode.jsonc`) or committed in the repository so workers can load it in their worktree; otherwise the worker session cannot resolve its agent. Run installs/builds inside the worktree if the project needs them.
 - Workers are separate sessions (not nested child sessions), because OpenCode's session-create API ignores `location` when `parentID` is set. Reports are delivered to the parent with `ctx.session.synthetic`.
-- Enforcement is advisory: policy injection + edit counter + review reminder, no hard stop hook. The gate runs the configured verify command with your user permissions; treat it as a check, not a sandbox.
+- Enforcement is advisory: policy injection, edit tracking, review reminder and a once-per-turn `experimental.idle` hold. There are no `PreToolUse` / `SubagentStart` / `SubagentStop` equivalents (plan gate, background-dispatch deny, worker wait hold), and the stop-audit depends on OpenCode's experimental hook. The gate runs the configured verify command with your user permissions; treat it as a check, not a sandbox.
 - macOS/Linux shell commands are supported. Windows is not tested.
 - External model behavior depends on the configured provider. Advisor context is redacted best-effort before it leaves the local session.
 

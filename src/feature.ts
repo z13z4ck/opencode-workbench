@@ -40,7 +40,23 @@ export interface WorkerRecord {
 const WORKERS_KEY = "workbench:workers"
 const STATS_KEY = "workbench:stats"
 const EDITS_KEY = "workbench:edits"
-const CONSULTS_KEY = "workbench:consults"
+const AUDIT_KEY = "workbench:audit"
+
+const storageLocks = new WeakMap<object, Promise<unknown>>()
+
+/** Serialize read-modify-write storage updates per plugin context. */
+async function withStorageLock<T>(ctx: Ctx, update: () => Promise<T>): Promise<T> {
+  const previous = storageLocks.get(ctx) ?? Promise.resolve()
+  const run = previous.then(update, update)
+  storageLocks.set(
+    ctx,
+    run.then(
+      () => undefined,
+      () => undefined,
+    ),
+  )
+  return run
+}
 
 const monitors = new Set<string>()
 
@@ -163,26 +179,32 @@ export async function recordConsult(ctx: Ctx, kind: string, model: string, ok: b
   })
 }
 
-export async function markConsulted(ctx: Ctx, sessionID: string | undefined): Promise<void> {
-  if (!sessionID) return
-  const raw = await ctx.storage.get(CONSULTS_KEY)
-  const map = raw && typeof raw === "object" ? { ...(raw as Record<string, boolean>) } : {}
-  map[sessionID] = true
-  await ctx.storage.set(CONSULTS_KEY, map as any)
-}
-
 export async function readEditedFiles(ctx: Ctx): Promise<Record<string, string[]>> {
   const raw = await ctx.storage.get(EDITS_KEY)
   return raw && typeof raw === "object" ? (raw as Record<string, string[]>) : {}
 }
 
-export async function recordEdit(ctx: Ctx, sessionID: string | undefined, file: string | undefined): Promise<void> {
-  if (!sessionID || !file) return
-  const edits = await readEditedFiles(ctx)
-  const set = new Set(edits[sessionID] ?? [])
-  set.add(file)
-  edits[sessionID] = [...set]
-  await ctx.storage.set(EDITS_KEY, edits as any)
+function isCountableEdit(file: string): boolean {
+  const normalized = file.replaceAll("\\", "/").trim()
+  if (!normalized) return false
+  return (
+    normalized !== ".git" &&
+    !normalized.startsWith(".git/") &&
+    !normalized.includes("/.git/") &&
+    !normalized.endsWith("/.git")
+  )
+}
+
+export function recordEdit(ctx: Ctx, sessionID: string | undefined, file: string | undefined): Promise<void> {
+  if (!sessionID || !file || !isCountableEdit(file)) return Promise.resolve()
+  const normalized = file.trim()
+  return withStorageLock(ctx, async () => {
+    const edits = await readEditedFiles(ctx)
+    const current = edits[sessionID] ?? []
+    if (current.includes(normalized)) return
+    edits[sessionID] = [...current, normalized]
+    await ctx.storage.set(EDITS_KEY, edits as any)
+  })
 }
 
 export async function unreviewedEdits(ctx: Ctx): Promise<Record<string, number>> {
@@ -190,19 +212,55 @@ export async function unreviewedEdits(ctx: Ctx): Promise<Record<string, number>>
   return Object.fromEntries(Object.entries(edits).filter(([, files]) => files.length > 0).map(([session, files]) => [session, files.length]))
 }
 
-export async function clearEdits(ctx: Ctx, sessionID: string | undefined): Promise<void> {
-  if (!sessionID) return
-  const edits = await readEditedFiles(ctx)
-  if (!(sessionID in edits)) return
-  delete edits[sessionID]
-  await ctx.storage.set(EDITS_KEY, edits as any)
+async function readAuditState(ctx: Ctx): Promise<Record<string, boolean>> {
+  const raw = await ctx.storage.get(AUDIT_KEY)
+  return raw && typeof raw === "object" ? (raw as Record<string, boolean>) : {}
 }
 
-export async function activeConsulted(ctx: Ctx, sessionID: string | undefined): Promise<boolean> {
-  if (!sessionID) return false
-  const raw = await ctx.storage.get(CONSULTS_KEY)
-  const map = raw && typeof raw === "object" ? (raw as Record<string, boolean>) : {}
-  return map[sessionID] === true
+/** Successful consultation: the pending change set is reviewed and the turn's stop-audit re-arms. */
+export function clearEdits(ctx: Ctx, sessionID: string | undefined): Promise<void> {
+  if (!sessionID) return Promise.resolve()
+  return withStorageLock(ctx, async () => {
+    const edits = await readEditedFiles(ctx)
+    if (sessionID in edits) {
+      delete edits[sessionID]
+      await ctx.storage.set(EDITS_KEY, edits as any)
+    }
+    const audit = await readAuditState(ctx)
+    if (sessionID in audit) {
+      delete audit[sessionID]
+      await ctx.storage.set(AUDIT_KEY, audit as any)
+    }
+  })
+}
+
+/**
+ * Atomically claim this turn's stop-audit hold: returns the pending files when the session has
+ * at least `threshold` unreviewed edits and was not held yet this turn, marking it held.
+ */
+export function claimStopAudit(ctx: Ctx, sessionID: string | undefined, threshold: number): Promise<string[] | undefined> {
+  if (!sessionID || threshold <= 0) return Promise.resolve(undefined)
+  return withStorageLock(ctx, async () => {
+    const audit = await readAuditState(ctx)
+    if (audit[sessionID] === true) return undefined
+    const edits = await readEditedFiles(ctx)
+    const files = edits[sessionID] ?? []
+    if (files.length < threshold) return undefined
+    audit[sessionID] = true
+    await ctx.storage.set(AUDIT_KEY, audit as any)
+    return files
+  })
+}
+
+/** A new real user prompt starts a new turn, so the stop-audit may hold once again. */
+export function clearAuditNudged(ctx: Ctx, sessionID: string | undefined): Promise<void> {
+  if (!sessionID) return Promise.resolve()
+  return withStorageLock(ctx, async () => {
+    const audit = await readAuditState(ctx)
+    if (!(sessionID in audit)) return
+    delete audit[sessionID]
+    await ctx.storage.set(AUDIT_KEY, audit as any)
+  })
 }
 
 export interface AssistantMessage {

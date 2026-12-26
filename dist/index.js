@@ -4,9 +4,9 @@ import { fileURLToPath } from "node:url";
 import { Plugin, Skill } from "@opencode/plugin";
 import { consultAdvisor } from "./advisor.js";
 import { normalizeConfig } from "./config.js";
-import { activeConsulted, dispatchFeature, formatRoster, gateWorker, markConsulted, monitorWorker, readStats, readWorkers, recordEdit, statusWorkers, unreviewedEdits, } from "./feature.js";
+import { claimStopAudit, clearAuditNudged, dispatchFeature, formatRoster, gateWorker, monitorWorker, readStats, readWorkers, recordEdit, statusWorkers, unreviewedEdits, } from "./feature.js";
 import { advisorAgentModel, workerModel } from "./models.js";
-import { COMMANDS, agentSpecs, buildPolicyInjection, buildStatusText } from "./prompts.js";
+import { COMMANDS, agentSpecs, buildPolicyInjection, buildStatusText, buildStopAuditMessage } from "./prompts.js";
 function permissionsFor(access, key) {
     if (access === "full") {
         const rules = [
@@ -55,16 +55,67 @@ async function loadIcmSkill() {
         return undefined;
     }
 }
-function extractEditedPath(input) {
-    if (!input || typeof input !== "object")
-        return undefined;
-    const record = input;
-    for (const key of ["filePath", "path", "file", "filename"]) {
-        const value = record[key];
+function extractEditedPaths(toolName, input, result) {
+    const paths = new Set();
+    const add = (value) => {
         if (typeof value === "string" && value.trim())
-            return value.trim();
+            paths.add(value.trim());
+    };
+    const record = input && typeof input === "object" ? input : undefined;
+    if (record) {
+        for (const key of ["filePath", "path", "file", "filename"])
+            add(record[key]);
     }
-    return undefined;
+    if (toolName === "patch" || toolName === "apply_patch") {
+        const resultRecord = result && typeof result === "object" ? result : undefined;
+        const metadata = resultRecord?.metadata && typeof resultRecord.metadata === "object"
+            ? resultRecord.metadata
+            : undefined;
+        if (Array.isArray(metadata?.files)) {
+            for (const item of metadata.files) {
+                if (!item || typeof item !== "object")
+                    continue;
+                const file = item;
+                if (typeof file.file === "string" && file.file.trim())
+                    add(file.file);
+                else if (typeof file.relativePath === "string" && file.relativePath.trim())
+                    add(file.relativePath);
+                else
+                    add(file.filePath);
+                add(file.from);
+            }
+        }
+        if (record && typeof record.patchText === "string") {
+            for (const match of record.patchText.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm))
+                add(match[1]);
+            for (const match of record.patchText.matchAll(/^\*\*\* Move to: (.+)$/gm))
+                add(match[1]);
+        }
+    }
+    return [...paths];
+}
+function resolveEditPath(file, baseDir) {
+    const trimmed = file.trim();
+    if (!trimmed)
+        return "";
+    if (!baseDir)
+        return trimmed;
+    return path.resolve(baseDir, trimmed.replaceAll("\\", "/"));
+}
+async function sessionDirectory(ctx, sessionID) {
+    if (sessionID) {
+        try {
+            const session = (await ctx.session.get({ sessionID }));
+            const dir = session?.location?.directory;
+            if (typeof dir === "string" && dir)
+                return dir;
+        }
+        catch {
+            // Fall back to the plugin location.
+        }
+    }
+    const fallback = ctx.location?.directory;
+    return typeof fallback === "string" && fallback ? fallback : undefined;
 }
 export default Plugin.define({
     id: "workbench",
@@ -288,17 +339,18 @@ export default Plugin.define({
                 },
             });
         });
-        // ---- Policy injection ----------------------------------------------
+        // ---- Hooks ----------------------------------------------------------
+        // Policy injection, review reminder and stop-audit are all fail-open.
         const injectPolicy = async (event) => {
             if (typeof event.agent !== "string")
                 return;
             if (event.agent === "workbench-advisor" || isWorkerAgent(event.agent))
                 return;
-            if (event.agent === "compaction" || event.agent === "title" || event.agent === "summary" || event.agent === "explore")
+            if (event.agent === "explore")
                 return;
             event.system.push({ type: "text", text: buildPolicyInjection(config) });
             if (config.advisor.enabled && config.feature.fileThreshold > 0) {
-                const sessionID = event.sessionID;
+                const sessionID = typeof event.sessionID === "string" ? event.sessionID : undefined;
                 if (sessionID) {
                     try {
                         const workers = await readWorkers(ctx);
@@ -308,7 +360,7 @@ export default Plugin.define({
                         }
                         const edits = await unreviewedEdits(ctx);
                         const count = edits[sessionID] ?? 0;
-                        if (count >= config.feature.fileThreshold && !(await activeConsulted(ctx, sessionID))) {
+                        if (count >= config.feature.fileThreshold) {
                             event.system.push({
                                 type: "text",
                                 text: `[opencode-workbench review reminder] You edited ${count} distinct files since the last advisor consultation in this session. Get a verification review with workbench_advisor (kind: review) before finishing and quote its MODEL, VERDICT and RISKS lines.`,
@@ -322,19 +374,56 @@ export default Plugin.define({
             }
         };
         await ctx.session.hook("context", injectPolicy);
-        await ctx.session.hook("compaction", injectPolicy);
-        // ---- Tool hooks: edit tracking and consultation state --------------
-        await ctx.tool.hook("execute.after", (event) => {
-            const anyEvent = event;
-            if (anyEvent.status !== "completed")
-                return;
-            const toolName = String(anyEvent.tool ?? "");
-            if (["edit", "write", "patch", "apply_patch"].includes(toolName)) {
-                const file = extractEditedPath(anyEvent.input);
-                void recordEdit(ctx, anyEvent.sessionID, file).catch(() => { });
+        // A real user prompt starts a new turn: re-arm the stop-audit hold.
+        await ctx.session.hook("prompt", async (event) => {
+            try {
+                await clearAuditNudged(ctx, event.sessionID);
             }
-            if (toolName === "workbench_advisor") {
-                void markConsulted(ctx, anyEvent.sessionID).catch(() => { });
+            catch {
+                // Re-arming the stop-audit is fail-open.
+            }
+        });
+        // Stop audit: hold the turn once when it ends with unreviewed edits.
+        // Injected input keeps the session running in the same execution.
+        if (config.advisor.enabled && config.feature.fileThreshold > 0) {
+            await ctx.session.hook("experimental.idle", async (event) => {
+                try {
+                    // Only this session's own background work will wake it again. Descendant jobs
+                    // wake the descendant, so they must not suppress this session's stop-audit.
+                    if (event.background.some((job) => String(job.sessionID) === String(event.sessionID)))
+                        return;
+                    const sessionID = String(event.sessionID);
+                    const files = await claimStopAudit(ctx, sessionID, config.feature.fileThreshold);
+                    if (!files)
+                        return;
+                    await ctx.session.synthetic({
+                        sessionID,
+                        text: buildStopAuditMessage(files),
+                        description: "advisor review reminder",
+                        metadata: { source: "opencode-workbench", kind: "stop-audit" },
+                    });
+                }
+                catch {
+                    // Stop audit is fail-open.
+                }
+            });
+        }
+        // ---- Tool hooks: edit tracking and consultation state --------------
+        await ctx.tool.hook("execute.after", async (event) => {
+            if (event.status !== "completed")
+                return;
+            const toolName = String(event.tool ?? "");
+            if (!["edit", "write", "patch", "apply_patch"].includes(toolName))
+                return;
+            // The advisor is read-only by default; any edits it makes are its own.
+            if (String(event.agent ?? "") === "workbench-advisor")
+                return;
+            const files = extractEditedPaths(toolName, event.input, event.result);
+            if (files.length === 0)
+                return;
+            const baseDir = await sessionDirectory(ctx, event.sessionID);
+            for (const file of files) {
+                await recordEdit(ctx, event.sessionID, resolveEditPath(file, baseDir)).catch(() => { });
             }
         });
         // ---- Recover monitors for running workers after a reload -----------
