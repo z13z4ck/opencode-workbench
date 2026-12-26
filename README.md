@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="opencode-workbench: background feature workers in isolated worktrees, a fresh-context advisor with model attribution, and the ICM Architect skill for OpenCode" width="100%">
+</p>
+
 # opencode-workbench
 
 An OpenCode V2 plugin that ports the useful parts of [claude-plugins](https://github.com/z13z4ck/claude-plugins) for OpenCode: **background feature workers in isolated worktrees**, a **fresh-context advisor** with policy and report gating, and the **ICM Architect skill**.
