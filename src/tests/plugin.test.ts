@@ -6,7 +6,7 @@ import test from "node:test"
 import { fileURLToPath } from "node:url"
 import plugin from "../index.js"
 import { normalizeConfig } from "../config.js"
-import { activeMonitorCount } from "../feature.js"
+import { activeMonitorCount, monitorWorker } from "../feature.js"
 import { agentSpecs, buildWorkerPrompt } from "../prompts.js"
 
 interface FakeState {
@@ -1179,6 +1179,87 @@ test("wait errors mark the worker failed without stalling", async () => {
   } finally {
     await dispose()
     await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("a hanging session.get poll does not block the stall watchdog", async () => {
+  const dir = await makeGitRepo()
+  const { behavior } = deferredWaitBehavior()
+  const hangingGet = deferredValue<any>()
+  behavior.sessionGet = () => hangingGet.promise
+  const { state, dispose } = await load({ feature: { workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "hungget", brief: "Hanging get", verify: "node check.mjs" },
+      { sessionID: "parent_hungget", signal: new AbortController().signal },
+    )
+    await waitFor(() => state.synthetic.length === 1, 5000)
+    const stored = (state.storage.get("workbench:workers") as any).hungget
+    assert.equal(stored.status, "stalled")
+    assert.equal(state.interrupts.length, 1)
+    assert.equal(state.interrupts[0].resume, false)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("dispatch prompt failure interrupts and removes the created session", async () => {
+  const dir = await makeGitRepo()
+  const { state, dispose } = await load(
+    { models: { worker: "bad/worker" }, feature: { gateTimeoutSec: 10 } },
+    dir,
+    { failModels: ["worker"] },
+  )
+  try {
+    const result = await state.tools.get("feature_dispatch").execute(
+      { slug: "promptfail", brief: "Prompt failure" },
+      { sessionID: "parent_promptfail", signal: new AbortController().signal },
+    )
+    assert.ok(result.content.includes("Could not start worker session"))
+    const workerSession = state.created.find((session) => session.agent === "feature-builder")
+    assert.ok(workerSession)
+    assert.equal(state.interrupts.length, 1)
+    assert.equal(state.interrupts[0].sessionID, workerSession.id)
+    assert.equal(state.interrupts[0].resume, false)
+    assert.equal(state.sessions.has(workerSession.id), false)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("monitorWorker does not register a monitor after plugin disposal", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-dispose-"))
+  const { behavior } = deferredWaitBehavior()
+  const { ctx, dispose } = await load({ feature: { workerStallTimeoutSec: 30 } }, dir, behavior, (seeded) => {
+    seeded.sessions.set("ses_disposed", { id: "ses_disposed", location: { directory: dir } })
+    seeded.storage.set("workbench:workers", {
+      disposed: {
+        slug: "disposed",
+        branch: "crew/disposed",
+        base: "main",
+        worktree: dir,
+        sessionID: "ses_disposed",
+        parentSessionID: "",
+        tier: "opus",
+        agent: "feature-builder",
+        status: "running",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+    })
+  })
+  try {
+    await waitFor(() => activeMonitorCount(ctx) === 1, 1000)
+    await dispose()
+    assert.equal(activeMonitorCount(ctx), 0)
+    await monitorWorker(ctx, normalizeConfig({ feature: { workerStallTimeoutSec: 30 } }), "disposed")
+    assert.equal(activeMonitorCount(ctx), 0)
+  } finally {
     await fs.rm(dir, { recursive: true, force: true })
   }
 })

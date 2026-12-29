@@ -209,6 +209,29 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, signal: AbortSignal, fallback: T): Promise<T> {
+  if (signal.aborted) return Promise.resolve(fallback)
+  return new Promise((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout>
+    const finish = (value: T) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener("abort", onAbort)
+      resolve(value)
+    }
+    const onAbort = () => finish(fallback)
+    timer = setTimeout(() => finish(fallback), ms)
+    timer.unref?.()
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => finish(value),
+      () => finish(fallback),
+    )
+  })
+}
+
 function sessionUpdatedAt(session: any): number | undefined {
   const updated = session?.time?.updated
   if (typeof updated === "number" && Number.isFinite(updated)) return updated
@@ -698,6 +721,18 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
     if (!session?.id) throw new Error("session create returned no id")
     await ctx.session.prompt({ sessionID: session.id, text: prompt })
   } catch (error) {
+    if (session?.id) {
+      try {
+        await ctx.session.interrupt({ sessionID: session.id, resume: false })
+      } catch {
+        // Best effort; the session is removed below when supported.
+      }
+      try {
+        await ctx.session.remove?.({ sessionID: session.id })
+      } catch {
+        // The session may not be removable; the worktree cleanup below still runs.
+      }
+    }
     await runProcess("git", ["worktree", "remove", "--force", worktree], root, 30_000)
     await runProcess("git", ["branch", "-D", branch], root, 30_000)
     return { ok: false, content: `Could not start worker session: ${errorText(error)}` }
@@ -721,6 +756,8 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
     ...(input.verify?.trim() ? { verify: input.verify.trim() } : {}),
   }
   const registered = await withStorageLock(ctx, async () => {
+    const state = stateFor(ctx)
+    if (state.disposed) return { ok: false as const, content: "Plugin is shutting down; worker was not registered." }
     const currentWorkers = await readWorkers(ctx)
     if (currentWorkers[slug]) {
       return { ok: false as const, content: `Worker slug ${slug} already exists; pass a different slug or resume it with message.` }
@@ -731,7 +768,6 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
     }
     currentWorkers[slug] = worker
     await writeWorkers(ctx, currentWorkers)
-    const state = stateFor(ctx)
     state.hotActivity.set(session.id, now)
     state.workerSessions.add(session.id)
     return { ok: true as const }
@@ -853,13 +889,14 @@ export async function cancelWorker(
 
 export async function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: string, expectedAttemptId?: number): Promise<void> {
   const registration = await withStorageLock(ctx, async () => {
+    const state = stateFor(ctx)
+    if (state.disposed) return undefined
     const workers = await readWorkers(ctx)
     const worker = workers[slug]
     if (!worker?.sessionID) return undefined
     if (worker.status !== "running") return undefined
     const attemptId = attemptIdOf(worker)
     if (expectedAttemptId !== undefined && attemptId !== expectedAttemptId) return undefined
-    const state = stateFor(ctx)
     const existing = state.monitors.get(slug)
     if (existing) {
       if (existing.attemptId === attemptId) return undefined
@@ -898,6 +935,7 @@ export async function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: str
 
   let stalled = false
   let outcome: WaitOutcome | undefined
+  let pendingGet: Promise<any> | undefined
   try {
     for (;;) {
       if (signal.aborted) return
@@ -905,15 +943,25 @@ export async function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: str
         outcome = waitState.outcome
         break
       }
-      try {
-        const session = await ctx.session.get({ sessionID })
-        const updated = sessionUpdatedAt(session)
-        if (updated !== undefined && updated > lastActivityAt) {
-          lastActivityAt = updated
-          await persistActivity(ctx, sessionID, updated).catch(() => {})
+      if (typeof ctx.session?.get === "function") {
+        if (!pendingGet) {
+          const request = Promise.resolve().then(() => ctx.session.get({ sessionID }))
+          pendingGet = request
+          const clear = () => {
+            if (pendingGet === request) pendingGet = undefined
+          }
+          void request.then(clear, clear)
         }
-      } catch {
-        // A failed get is not proof of staleness; hooks still count and timeout remains the backstop.
+        const session = await withTimeout(pendingGet, pollMs, signal, undefined)
+        try {
+          const updated = sessionUpdatedAt(session)
+          if (updated !== undefined && updated > lastActivityAt) {
+            lastActivityAt = updated
+            await persistActivity(ctx, sessionID, updated).catch(() => {})
+          }
+        } catch {
+          // A failed get is not proof of staleness; hooks still count and timeout remains the backstop.
+        }
       }
       const hot = state.hotActivity.get(sessionID)
       if (hot !== undefined && hot > lastActivityAt) lastActivityAt = hot
