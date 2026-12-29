@@ -42,7 +42,34 @@ export interface StatusWorker {
     };
     model?: string;
     updatedAt?: number;
+    lastActivityAt?: number;
+    createdAt?: number;
+    logDir?: string;
 }
+export declare function workerActivityTime(worker: {
+    lastActivityAt?: number;
+    updatedAt?: number;
+    createdAt?: number;
+}): number | undefined;
+export declare function formatActivityAge(at: number | undefined, now?: number): string;
+export declare function isWorkerStale(worker: {
+    status: string;
+    lastActivityAt?: number;
+    updatedAt?: number;
+    createdAt?: number;
+}, stallTimeoutSec: number, now?: number): boolean;
+export declare function workerStatusCell(worker: {
+    status: string;
+    gate?: {
+        status: string;
+    };
+    lastActivityAt?: number;
+    updatedAt?: number;
+    createdAt?: number;
+}, stallTimeoutSec: number, now?: number): string;
+export declare function workerLogCell(worker: {
+    logDir?: string;
+}): string;
 export interface StatusInfo {
     consults: number;
     lastConsult?: {

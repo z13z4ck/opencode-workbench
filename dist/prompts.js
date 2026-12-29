@@ -28,7 +28,7 @@ Work in this order:
    - one verification review of your final committed diff when it touches four or more files or when the brief asks for review.
    Consult mid-way only after two failed attempts at the same bug or an unexplained test failure. Pass absolute paths and, for a review, point to the diff file and the verify log. Check every advisor point against the code; fix the ones that hold, and list rejected ones with file:line or command evidence under open:. If the advisor is unreachable, note why and carry on.
 5. Verify. Run the checks you planned and the project's relevant tests, linter or build for what you changed. Never claim something passed unless you ran it in this worktree. Keep long output out of your context: append check output to the run log path given in your brief and only inspect the tail or failures. Run long commands with a time limit. Stop dev servers or watchers before finishing.
-6. Commit in logical commits on your branch before finishing. No empty or placeholder commits. Leave the worktree clean: git status --porcelain must be empty at DONE. Never push, merge into, rebase or update the default branch.
+6. Commit early and incrementally on your branch: commit as soon as your edits compile or pass a focused check, commit again at each milestone or completed acceptance criterion, and commit before running long verification suites or full builds, so a stall or timeout never leaves hours of uncommitted work. No empty or placeholder commits. Leave the worktree clean: git status --porcelain must be empty at DONE. Never push, merge into, rebase or update the default branch.
 7. Review and verify again after fixes if needed. If a behaviour fix changed code, re-run checks and commit.
 8. Blocked. If a decision only the user can make is needed, or scope is unclear, commit what you have and finish with NEEDS-ANSWER. Do not guess.
 
@@ -104,7 +104,7 @@ export const COMMANDS = [
     {
         name: "feature",
         description: "Dispatch a feature to a background feature worker in its own git worktree.",
-        template: "Dispatch this feature to a background worker using the feature_dispatch tool: $ARGUMENTS\n\nWrite a self-contained brief: goal, acceptance criteria, files/areas it owns (including test files), files it must not touch, branch `crew/<slug>`, base branch, decisions already made, and the verify command(s) or 'none exist'. Pick the tier by the rules: deep for migrations, schemas/data models, concurrency, performance, security or cross-cutting refactors; sonnet only when the brief names a verify command, names an existing pattern to copy, covers one area and leaves no open decision; otherwise opus. After dispatch, reply in one or two lines plus the Worker | Tier | Branch | Status roster table and end your turn.",
+        template: "Dispatch this feature to a background worker using the feature_dispatch tool: $ARGUMENTS\n\nWrite a self-contained brief: goal, acceptance criteria, files/areas it owns (including test files), files it must not touch, branch `crew/<slug>`, base branch, decisions already made, and the verify command(s) or 'none exist'. Pick the tier by the rules: deep for migrations, schemas/data models, concurrency, performance, security or cross-cutting refactors; sonnet only when the brief names a verify command, names an existing pattern to copy, covers one area and leaves no open decision; otherwise opus. After dispatch, reply in one or two lines plus the Worker | Tier | Branch | Status | Last activity | Log roster table and end your turn.",
         fallback: "Ask me for the feature to build, acceptance criteria and the verify command, then dispatch it with the feature_dispatch tool.",
     },
     {
@@ -112,6 +112,12 @@ export const COMMANDS = [
         description: "Show the feature worker roster and recent worker outcomes.",
         template: "Use the feature_status tool to show the current worker roster and status.",
         fallback: "Use the feature_status tool to show the current worker roster and status.",
+    },
+    {
+        name: "feature-cancel",
+        description: "Cancel a running background feature worker and free its slot.",
+        template: "Use the feature_cancel tool to cancel the running worker: $ARGUMENTS\n\nReport the cancelled worker, its branch and whether its session was interrupted.",
+        fallback: "Use the feature_cancel tool with the worker slug or session id to cancel it.",
     },
     {
         name: "feature-gate",
@@ -183,6 +189,8 @@ export function buildWorkerPrompt(input) {
         "Brief:",
         input.brief.trim(),
         "",
+        "Commit policy: commit as soon as your edits compile or a focused check passes, commit again at each milestone, and commit before running long verification suites or full builds. Leave the worktree clean and committed at DONE so a stall never loses hours of work.",
+        "",
         "Return the exact DONE or NEEDS-ANSWER block from your instructions as your final message.",
     ];
     return lines.join("\n");
@@ -190,7 +198,7 @@ export function buildWorkerPrompt(input) {
 export function buildPolicyInjection(config) {
     const lines = ["[opencode-workbench policy]"];
     if (config.feature.enabled) {
-        lines.push("Feature workers: for a feature, change or revision that would keep this conversation busy for more than a few minutes, or for independent features that can run in parallel, delegate with the feature_dispatch tool instead of implementing it yourself. Do it for any request to build, change, fix or revise code unless it is a small unowned-file edit.", "Workers run in their own git worktree and branch (crew/<slug>) and report DONE or NEEDS-ANSWER back here. Keep a Worker | Tier | Branch | Status roster in your replies after every dispatch, report or status answer. Relay NEEDS-ANSWER questions verbatim; continue a worker with feature_send. Never merge, push or delete crew branches unless the user asks. The gate re-runs the verify command automatically on DONE; report GATE: PASS or GATE: FAIL verbatim and never take DONE on trust.");
+        lines.push("Feature workers: for a feature, change or revision that would keep this conversation busy for more than a few minutes, or for independent features that can run in parallel, delegate with the feature_dispatch tool instead of implementing it yourself. Do it for any request to build, change, fix or revise code unless it is a small unowned-file edit.", "Workers run in their own git worktree and branch (crew/<slug>) and report DONE or NEEDS-ANSWER back here. Keep a Worker | Tier | Branch | Status | Last activity | Log roster in your replies after every dispatch, report or status answer. Relay NEEDS-ANSWER questions verbatim; continue a worker with feature_send (it also resumes stalled, cancelled or failed workers with a new attempt) and cancel a runaway worker with feature_cancel. Never merge, push or delete crew branches unless the user asks. The gate re-runs the verify command automatically on DONE; report GATE: PASS or GATE: FAIL verbatim and never take DONE on trust.");
     }
     if (config.advisor.enabled) {
         const chain = resolveAdvisorChain(config.advisor, "general").map(modelLabel);
@@ -215,6 +223,48 @@ export function buildStopAuditMessage(files) {
         "Before finishing, run workbench_advisor with kind: review for one verification review of the change set: give it the goal, the exact files changed, and ask it to check the change set for defects, missed cases and anything the user should know. Quote its MODEL, VERDICT and RISKS lines word for word, check every point against the code, fix what holds, then finish. This hold fires once per turn.",
     ].join("\n");
 }
+export function workerActivityTime(worker) {
+    for (const value of [worker.lastActivityAt, worker.updatedAt, worker.createdAt]) {
+        if (typeof value === "number" && Number.isFinite(value))
+            return value;
+    }
+    return undefined;
+}
+export function formatActivityAge(at, now = Date.now()) {
+    if (at === undefined)
+        return "unknown";
+    const deltaSec = Math.max(0, Math.round((now - at) / 1000));
+    if (deltaSec < 5)
+        return "just now";
+    if (deltaSec < 60)
+        return `${deltaSec}s ago`;
+    const minutes = Math.floor(deltaSec / 60);
+    if (minutes < 60)
+        return `${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    const remMinutes = minutes % 60;
+    if (hours < 24)
+        return remMinutes ? `${hours}h ${remMinutes}m ago` : `${hours}h ago`;
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return remHours ? `${days}d ${remHours}h ago` : `${days}d ago`;
+}
+export function isWorkerStale(worker, stallTimeoutSec, now = Date.now()) {
+    if (worker.status !== "running")
+        return false;
+    const at = workerActivityTime(worker);
+    if (at === undefined)
+        return false;
+    return now - at > stallTimeoutSec * 1000;
+}
+export function workerStatusCell(worker, stallTimeoutSec, now = Date.now()) {
+    const gate = worker.gate ? ` (gate ${worker.gate.status})` : "";
+    const stale = isWorkerStale(worker, stallTimeoutSec, now) ? " (STALE)" : "";
+    return `${worker.status}${stale}${gate}`;
+}
+export function workerLogCell(worker) {
+    return worker.logDir && worker.logDir.trim() ? worker.logDir : "(none)";
+}
 export function buildStatusText(config, info) {
     const lines = ["# opencode-workbench status", ""];
     lines.push(`- Advisor: ${config.advisor.enabled ? config.advisor.mode : "off"} (role: ${config.advisor.role}, redactSecrets: ${config.advisor.redactSecrets})`);
@@ -230,7 +280,7 @@ export function buildStatusText(config, info) {
         const model = workerModel(config, tier);
         lines.push(`- Feature worker [${tier}]: ${model ? modelLabel(model) : "(session default model)"}`);
     }
-    lines.push(`- Feature workers: max ${config.feature.maxWorkers}, review threshold ${config.feature.fileThreshold} files, gate timeout ${config.feature.gateTimeoutSec}s, base ${config.feature.base ?? "(repo default)"}`);
+    lines.push(`- Feature workers: max ${config.feature.maxWorkers}, review threshold ${config.feature.fileThreshold} files, gate timeout ${config.feature.gateTimeoutSec}s, worker stall timeout ${config.feature.workerStallTimeoutSec}s, base ${config.feature.base ?? "(repo default)"}`);
     lines.push(`- Advisor consults: ${info.consults}${info.lastConsult ? ` (last: ${info.lastConsult.kind} on ${info.lastConsult.model}, ${info.lastConsult.ok ? "ok" : "failed"})` : ""}`);
     if (info.unreviewedEdits && Object.keys(info.unreviewedEdits).length > 0) {
         lines.push(`- Unreviewed edits: ${Object.entries(info.unreviewedEdits)
@@ -238,10 +288,12 @@ export function buildStatusText(config, info) {
             .join(", ")}`);
     }
     if (info.workers.length > 0) {
-        lines.push("", "## Feature workers", "", "| Worker | Tier | Branch | Status |", "| --- | --- | --- | --- |");
+        const now = Date.now();
+        lines.push("", "## Feature workers", "", "| Worker | Tier | Branch | Status | Last activity | Log |", "| --- | --- | --- | --- | --- | --- |");
         for (const worker of info.workers) {
-            const status = worker.gate ? `${worker.status} (gate ${worker.gate.status})` : worker.status;
-            lines.push(`| \`${worker.slug}\` | ${worker.tier} | \`${worker.branch}\` | ${status} |`);
+            const status = workerStatusCell(worker, config.feature.workerStallTimeoutSec, now);
+            const age = formatActivityAge(workerActivityTime(worker), now);
+            lines.push(`| \`${worker.slug}\` | ${worker.tier} | \`${worker.branch}\` | ${status} | ${age} | ${workerLogCell(worker)} |`);
         }
     }
     else {

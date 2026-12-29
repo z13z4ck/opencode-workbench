@@ -26,6 +26,7 @@ export interface FeatureConfig {
   enabled: boolean
   maxWorkers: number
   gateTimeoutSec: number
+  workerStallTimeoutSec: number
   fileThreshold: number
   base?: string
 }
@@ -131,6 +132,7 @@ export function normalizeConfig(raw: unknown): WorkbenchConfig {
       enabled: bool(featureRaw.enabled, true),
       maxWorkers: num(featureRaw.maxWorkers, 4, 1, 16),
       gateTimeoutSec: num(featureRaw.gateTimeoutSec, 600, 5, 7_200),
+      workerStallTimeoutSec: num(featureRaw.workerStallTimeoutSec ?? featureRaw.workerTimeoutSec, 1_200, 1, 86_400),
       fileThreshold: num(featureRaw.fileThreshold, 4, 1, 100),
       base: str(featureRaw.base),
     },

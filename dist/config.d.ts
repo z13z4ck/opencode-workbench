@@ -21,6 +21,7 @@ export interface FeatureConfig {
     enabled: boolean;
     maxWorkers: number;
     gateTimeoutSec: number;
+    workerStallTimeoutSec: number;
     fileThreshold: number;
     base?: string;
 }

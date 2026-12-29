@@ -8,6 +8,7 @@ export interface GateResult {
     filesChanged?: number;
     log?: string;
 }
+export type WorkerStatus = "running" | "stalled" | "cancelled" | "needs-answer" | "done" | "failed";
 export interface WorkerRecord {
     slug: string;
     branch: string;
@@ -17,15 +18,23 @@ export interface WorkerRecord {
     parentSessionID: string;
     tier: WorkerTier;
     agent: string;
-    status: "running" | "needs-answer" | "done" | "failed";
+    status: WorkerStatus;
     createdAt: number;
     updatedAt: number;
+    attemptId?: number;
+    lastActivityAt?: number;
+    logDir?: string;
     verify?: string;
     gate?: GateResult;
     report?: string;
     model?: string;
     lastQuestion?: string;
 }
+/** Record live activity for a session; hot in memory and throttled to storage. Fail-open for callers. */
+export declare function recordWorkerActivity(ctx: Ctx, sessionID: string | undefined, at?: number): Promise<void>;
+export declare function stopMonitor(ctx: Ctx, slug: string): void;
+export declare function disposeMonitors(ctx: Ctx): void;
+export declare function activeMonitorCount(ctx: Ctx): number;
 export interface RunResult {
     code: number | null;
     stdout: string;
@@ -95,9 +104,17 @@ export interface DispatchResult {
     worker?: WorkerRecord;
 }
 export declare function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerSessionID: string | undefined, input: DispatchInput): Promise<DispatchResult>;
-export declare function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: string): Promise<void>;
+export declare function cancelWorker(ctx: Ctx, input: {
+    slug?: string;
+    sessionID?: string;
+}): Promise<{
+    ok: boolean;
+    content: string;
+    worker?: WorkerRecord;
+}>;
+export declare function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: string, expectedAttemptId?: number): Promise<void>;
 export declare function formatWorkerReport(worker: WorkerRecord, report: ParsedReport): string;
 export declare function statusWorkers(ctx: Ctx): Promise<WorkerRecord[]>;
-export declare function formatRoster(workers: WorkerRecord[]): string;
+export declare function formatRoster(workers: WorkerRecord[], stallTimeoutSec?: number, now?: number): string;
 export declare function gateWorker(ctx: Ctx, config: WorkbenchConfig, slug: string, verifyOverride?: string): Promise<string>;
 export {};

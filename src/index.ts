@@ -5,8 +5,10 @@ import { Plugin, Skill } from "@opencode/plugin"
 import { consultAdvisor } from "./advisor.js"
 import { normalizeConfig, type AdvisorKind, type WorkbenchConfig } from "./config.js"
 import {
+  cancelWorker,
   claimStopAudit,
   clearAuditNudged,
+  disposeMonitors,
   dispatchFeature,
   formatRoster,
   gateWorker,
@@ -14,6 +16,7 @@ import {
   readStats,
   readWorkers,
   recordEdit,
+  recordWorkerActivity,
   statusWorkers,
   unreviewedEdits,
 } from "./feature.js"
@@ -273,7 +276,7 @@ export default Plugin.define({
         editor.add({
           name: "feature_send",
           description:
-            "Send an answer or revision to an existing background feature worker session and resume watching it until its next DONE or NEEDS-ANSWER report.",
+            "Send an answer or revision to an existing background feature worker session and resume watching it until its next DONE or NEEDS-ANSWER report. Also resumes stalled, cancelled or failed workers with a new attempt.",
           input: {
             type: "object",
             properties: {
@@ -297,13 +300,36 @@ export default Plugin.define({
         })
 
         editor.add({
+          name: "feature_cancel",
+          description:
+            "Cancel a running background feature worker: atomically marks it cancelled, frees its worker slot and best-effort interrupts its session. Accepts slug or session_id.",
+          input: {
+            type: "object",
+            properties: {
+              slug: { type: "string", description: "Worker slug shown in feature_status." },
+              session_id: { type: "string", description: "Worker session ID, if the slug is not known." },
+            },
+            additionalProperties: false,
+          },
+          options: { codemode: true },
+          execute: async (rawInput) => {
+            const input = (rawInput ?? {}) as Record<string, any>
+            const result = await cancelWorker(ctx, {
+              slug: typeof input.slug === "string" ? input.slug : undefined,
+              sessionID: typeof input.session_id === "string" ? input.session_id : undefined,
+            })
+            return { content: result.content }
+          },
+        })
+
+        editor.add({
           name: "feature_status",
-          description: "Show the feature worker roster: worker, tier, branch, status and gate result.",
+          description: "Show the feature worker roster: worker, tier, branch, status, last activity age, stale marker, gate result and worker log path.",
           input: { type: "object", additionalProperties: false },
           options: { codemode: true },
           execute: async () => {
             const workers = await statusWorkers(ctx)
-            return { content: formatRoster(workers) }
+            return { content: formatRoster(workers, config.feature.workerStallTimeoutSec) }
           },
         })
 
@@ -332,7 +358,7 @@ export default Plugin.define({
 
       editor.add({
         name: "workbench_status",
-        description: "Show opencode-workbench configuration: advisor routing, consultation counters, feature worker roster and unreviewed edit counts.",
+        description: "Show opencode-workbench configuration: advisor routing, consultation counters, feature worker roster (last activity, stale marker, log path) and unreviewed edit counts.",
         input: { type: "object", properties: { verbose: { type: "boolean" } }, additionalProperties: false },
         options: { codemode: true },
         execute: async () => {
@@ -351,6 +377,9 @@ export default Plugin.define({
                 ...(worker.gate ? { gate: worker.gate } : {}),
                 ...(worker.model ? { model: worker.model } : {}),
                 updatedAt: worker.updatedAt,
+                createdAt: worker.createdAt,
+                ...(worker.lastActivityAt !== undefined ? { lastActivityAt: worker.lastActivityAt } : {}),
+                ...(worker.logDir ? { logDir: worker.logDir } : {}),
               })),
               unreviewedEdits: edits,
             }),
@@ -362,6 +391,9 @@ export default Plugin.define({
     // ---- Hooks ----------------------------------------------------------
     // Policy injection, review reminder and stop-audit are all fail-open.
     const injectPolicy = async (event: { sessionID?: unknown; agent: string; system: unknown[] }) => {
+      if (config.feature.enabled && typeof event.sessionID === "string") {
+        await recordWorkerActivity(ctx, event.sessionID)
+      }
       if (typeof event.agent !== "string") return
       if (event.agent === "workbench-advisor" || isWorkerAgent(event.agent)) return
       if (event.agent === "explore") return
@@ -373,7 +405,7 @@ export default Plugin.define({
             const workers = await readWorkers(ctx)
             const active = Object.values(workers).filter((worker) => worker.status === "running" || worker.status === "needs-answer")
             if (active.length > 0) {
-              event.system.push({ type: "text", text: `[opencode-workbench roster]\n${formatRoster(active)}` })
+              event.system.push({ type: "text", text: `[opencode-workbench roster]\n${formatRoster(active, config.feature.workerStallTimeoutSec)}` })
             }
             const edits = await unreviewedEdits(ctx)
             const count = edits[sessionID] ?? 0
@@ -391,14 +423,23 @@ export default Plugin.define({
     }
     await ctx.session.hook("context", injectPolicy)
 
-    // A real user prompt starts a new turn: re-arm the stop-audit hold.
+    // A real user prompt starts a new turn: re-arm the stop-audit hold and note activity.
     await ctx.session.hook("prompt", async (event) => {
+      if (config.feature.enabled && event.sessionID) {
+        await recordWorkerActivity(ctx, String(event.sessionID))
+      }
       try {
         await clearAuditNudged(ctx, event.sessionID)
       } catch {
         // Re-arming the stop-audit is fail-open.
       }
     })
+
+    if (config.feature.enabled) {
+      await ctx.session.hook("experimental.step", async (event) => {
+        if (event.sessionID) await recordWorkerActivity(ctx, String(event.sessionID))
+      })
+    }
 
     // Stop audit: hold the turn once when it ends with unreviewed edits.
     // Injected input keeps the session running in the same execution.
@@ -423,8 +464,18 @@ export default Plugin.define({
       })
     }
 
-    // ---- Tool hooks: edit tracking and consultation state --------------
+    // ---- Tool hooks: activity, edit tracking and consultation state ----
+    await ctx.tool.hook("execute.before", async (event) => {
+      if (!config.feature.enabled) return
+      const sessionID = event.sessionID ? String(event.sessionID) : undefined
+      await recordWorkerActivity(ctx, sessionID)
+    })
+
     await ctx.tool.hook("execute.after", async (event) => {
+      if (config.feature.enabled) {
+        const sessionID = event.sessionID ? String(event.sessionID) : undefined
+        await recordWorkerActivity(ctx, sessionID)
+      }
       if (event.status !== "completed") return
       const toolName = String(event.tool ?? "")
       if (!["edit", "write", "patch", "apply_patch"].includes(toolName)) return
@@ -453,7 +504,8 @@ export default Plugin.define({
     }
 
     return () => {
-      // Registrations are disposed by OpenCode when the plugin unloads.
+      disposeMonitors(ctx)
+      // Other registrations are disposed by OpenCode when the plugin unloads.
     }
   },
 })

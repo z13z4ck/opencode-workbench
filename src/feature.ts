@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import type { WorkbenchConfig } from "./config.js"
 import { modelLabel, parseModel } from "./models.js"
-import { buildWorkerPrompt } from "./prompts.js"
+import { buildWorkerPrompt, formatActivityAge, workerActivityTime, workerLogCell, workerStatusCell } from "./prompts.js"
 
 type Ctx = any
 
@@ -18,6 +18,8 @@ export interface GateResult {
   log?: string
 }
 
+export type WorkerStatus = "running" | "stalled" | "cancelled" | "needs-answer" | "done" | "failed"
+
 export interface WorkerRecord {
   slug: string
   branch: string
@@ -27,9 +29,12 @@ export interface WorkerRecord {
   parentSessionID: string
   tier: WorkerTier
   agent: string
-  status: "running" | "needs-answer" | "done" | "failed"
+  status: WorkerStatus
   createdAt: number
   updatedAt: number
+  attemptId?: number
+  lastActivityAt?: number
+  logDir?: string
   verify?: string
   gate?: GateResult
   report?: string
@@ -58,7 +63,161 @@ async function withStorageLock<T>(ctx: Ctx, update: () => Promise<T>): Promise<T
   return run
 }
 
-const monitors = new Set<string>()
+interface MonitorHandle {
+  slug: string
+  sessionID: string
+  attemptId: number
+  controller: AbortController
+}
+
+interface ContextState {
+  monitors: Map<string, MonitorHandle>
+  hotActivity: Map<string, number>
+  lastPersist: Map<string, number>
+}
+
+const contextStates = new WeakMap<object, ContextState>()
+
+function stateFor(ctx: Ctx): ContextState {
+  let state = contextStates.get(ctx)
+  if (!state) {
+    state = { monitors: new Map(), hotActivity: new Map(), lastPersist: new Map() }
+    contextStates.set(ctx, state)
+  }
+  return state
+}
+
+function attemptIdOf(worker: WorkerRecord): number {
+  return typeof worker.attemptId === "number" && Number.isFinite(worker.attemptId) ? worker.attemptId : 0
+}
+
+function workerActivityOf(worker: WorkerRecord): number {
+  for (const value of [worker.lastActivityAt, worker.updatedAt, worker.createdAt]) {
+    if (typeof value === "number" && Number.isFinite(value)) return value
+  }
+  return Date.now()
+}
+
+function defaultLogDir(slug: string): string {
+  return path.join(os.tmpdir(), "opencode-workbench", "runs", slug)
+}
+
+function noteHotActivity(ctx: Ctx, sessionID: string | undefined, at = Date.now()): void {
+  if (!sessionID) return
+  const state = stateFor(ctx)
+  const previous = state.hotActivity.get(sessionID) ?? 0
+  if (at > previous) state.hotActivity.set(sessionID, at)
+}
+
+const ACTIVITY_PERSIST_THROTTLE_MS = 100
+
+async function persistActivity(ctx: Ctx, sessionID: string, at: number): Promise<void> {
+  noteHotActivity(ctx, sessionID, at)
+  const state = stateFor(ctx)
+  const last = state.lastPersist.get(sessionID) ?? 0
+  if (at - last < ACTIVITY_PERSIST_THROTTLE_MS) return
+  state.lastPersist.set(sessionID, at)
+  await withStorageLock(ctx, async () => {
+    const workers = await readWorkers(ctx)
+    let changed = false
+    for (const worker of Object.values(workers)) {
+      if (worker.sessionID !== sessionID || worker.status !== "running") continue
+      worker.lastActivityAt = Math.max(worker.lastActivityAt ?? 0, at)
+      worker.updatedAt = Math.max(worker.updatedAt ?? 0, at)
+      workers[worker.slug] = worker
+      changed = true
+    }
+    if (changed) await writeWorkers(ctx, workers)
+  })
+}
+
+/** Record live activity for a session; hot in memory and throttled to storage. Fail-open for callers. */
+export async function recordWorkerActivity(ctx: Ctx, sessionID: string | undefined, at = Date.now()): Promise<void> {
+  if (!sessionID) return
+  try {
+    await persistActivity(ctx, sessionID, at)
+  } catch {
+    // Activity tracking must never break the host hooks.
+  }
+}
+
+export function stopMonitor(ctx: Ctx, slug: string): void {
+  const state = contextStates.get(ctx)
+  if (!state) return
+  const handle = state.monitors.get(slug)
+  if (!handle) return
+  state.monitors.delete(slug)
+  handle.controller.abort()
+}
+
+export function disposeMonitors(ctx: Ctx): void {
+  const state = contextStates.get(ctx)
+  if (!state) return
+  for (const handle of state.monitors.values()) handle.controller.abort()
+  state.monitors.clear()
+  state.hotActivity.clear()
+  state.lastPersist.clear()
+}
+
+export function activeMonitorCount(ctx: Ctx): number {
+  return contextStates.get(ctx)?.monitors.size ?? 0
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+function sessionUpdatedAt(session: any): number | undefined {
+  const updated = session?.time?.updated
+  if (typeof updated === "number" && Number.isFinite(updated)) return updated
+  if (updated instanceof Date) {
+    const ms = updated.getTime()
+    return Number.isFinite(ms) ? ms : undefined
+  }
+  if (typeof updated === "string") {
+    const ms = Date.parse(updated)
+    return Number.isFinite(ms) ? ms : undefined
+  }
+  if (updated && typeof updated === "object") {
+    const candidate = (updated as any).epochMillis ?? (updated as any).millis ?? (updated as any).value
+    if (typeof candidate === "number" && Number.isFinite(candidate)) return candidate
+  }
+  return undefined
+}
+
+async function transitionAttempt(
+  ctx: Ctx,
+  slug: string,
+  attemptId: number,
+  update: (worker: WorkerRecord) => void,
+): Promise<WorkerRecord | undefined> {
+  return withStorageLock(ctx, async () => {
+    const workers = await readWorkers(ctx)
+    const worker = workers[slug]
+    if (!worker) return undefined
+    if (worker.status !== "running") return undefined
+    if (attemptIdOf(worker) !== attemptId) return undefined
+    update(worker)
+    worker.updatedAt = Date.now()
+    workers[slug] = worker
+    await writeWorkers(ctx, workers)
+    return worker
+  })
+}
+
 
 export interface RunResult {
   code: number | null
@@ -415,13 +574,39 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
     if (!existing.sessionID) return { ok: false, content: `Worker ${existing.slug} has no session to resume.` }
     const text = (input.message ?? input.brief ?? "").trim()
     if (!text) return { ok: false, content: "Resume requires a message or brief." }
-    await ctx.session.prompt({ sessionID: existing.sessionID, text })
-    existing.status = "running"
-    existing.updatedAt = Date.now()
-    workers[existing.slug] = existing
-    await writeWorkers(ctx, workers)
-    void monitorWorker(ctx, config, existing.slug)
-    return { ok: true, content: `Resumed worker ${existing.slug} (session ${existing.sessionID}) on ${existing.branch}.`, worker: existing }
+    const now = Date.now()
+    const resumed = await withStorageLock(ctx, async () => {
+      const currentWorkers = await readWorkers(ctx)
+      const current = currentWorkers[existing.slug]
+      if (!current?.sessionID) return undefined
+      current.attemptId = attemptIdOf(current) + 1
+      current.status = "running"
+      current.updatedAt = now
+      current.lastActivityAt = now
+      current.logDir = current.logDir || defaultLogDir(current.slug)
+      currentWorkers[current.slug] = current
+      await writeWorkers(ctx, currentWorkers)
+      stateFor(ctx).hotActivity.set(current.sessionID, now)
+      return current
+    })
+    if (!resumed?.sessionID) return { ok: false, content: `Worker ${existing.slug} no longer exists.` }
+    stopMonitor(ctx, resumed.slug)
+    try {
+      await ctx.session.prompt({ sessionID: resumed.sessionID, text })
+    } catch (error) {
+      await transitionAttempt(ctx, resumed.slug, attemptIdOf(resumed), (worker) => {
+        worker.status = "failed"
+        worker.report = `Resume failed: ${errorText(error)}`
+        worker.lastActivityAt = Date.now()
+      })
+      return { ok: false, content: `Could not resume worker ${resumed.slug}: ${errorText(error)}` }
+    }
+    void monitorWorker(ctx, config, resumed.slug, attemptIdOf(resumed))
+    return {
+      ok: true,
+      content: `Resumed worker ${resumed.slug} (session ${resumed.sessionID}) on ${resumed.branch} as attempt ${attemptIdOf(resumed)}.`,
+      worker: resumed,
+    }
   }
 
   const brief = (input.brief ?? input.message ?? "").trim()
@@ -445,7 +630,7 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
   if (add.code !== 0) {
     return { ok: false, content: `Could not create worktree/branch ${branch} from ${base}: ${add.stderr.trim() || "git worktree add failed"}` }
   }
-  const logDir = path.join(os.tmpdir(), "opencode-workbench", "runs", slug)
+  const logDir = defaultLogDir(slug)
   await fs.mkdir(logDir, { recursive: true })
   const prompt = buildWorkerPrompt({ slug, branch, base, worktree, tier, brief, verify: input.verify, logDir })
   let session: any
@@ -478,14 +663,39 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
     status: "running",
     createdAt: now,
     updatedAt: now,
+    attemptId: 1,
+    lastActivityAt: now,
+    logDir,
     ...(input.verify?.trim() ? { verify: input.verify.trim() } : {}),
   }
-  workers[slug] = worker
-  await writeWorkers(ctx, workers)
+  const registered = await withStorageLock(ctx, async () => {
+    const currentWorkers = await readWorkers(ctx)
+    if (currentWorkers[slug]) {
+      return { ok: false as const, content: `Worker slug ${slug} already exists; pass a different slug or resume it with message.` }
+    }
+    const running = Object.values(currentWorkers).filter((item) => item.status === "running").length
+    if (running >= config.feature.maxWorkers) {
+      return { ok: false as const, content: `Too many running feature workers (${running}/${config.feature.maxWorkers}). Wait for one to report or raise feature.maxWorkers.` }
+    }
+    currentWorkers[slug] = worker
+    await writeWorkers(ctx, currentWorkers)
+    stateFor(ctx).hotActivity.set(session.id, now)
+    return { ok: true as const }
+  })
+  if (!registered.ok) {
+    try {
+      await ctx.session.remove?.({ sessionID: session.id })
+    } catch {
+      // The session may not be removable; the worktree cleanup below still runs.
+    }
+    await runProcess("git", ["worktree", "remove", "--force", worktree], root, 30_000)
+    await runProcess("git", ["branch", "-D", branch], root, 30_000)
+    return { ok: false, content: registered.content }
+  }
   await updateStats(ctx, (stats) => {
     stats.featureDispatches += 1
   })
-  void monitorWorker(ctx, config, slug)
+  void monitorWorker(ctx, config, slug, 1)
   return {
     ok: true,
     content: `Dispatched ${slug} (${tier} tier, ${agent}) on ${branch} from ${base}; worktree ${worktree}; sessionID ${session.id}. A report will arrive in this session when it finishes.`,
@@ -503,86 +713,248 @@ function errorText(error: unknown): string {
   return typeof error === "string" ? error : JSON.stringify(error)
 }
 
-export async function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: string): Promise<void> {
-  const workers = await readWorkers(ctx)
-  const worker = workers[slug]
-  if (!worker?.sessionID) return
-  const key = `${worker.sessionID}`
-  if (monitors.has(key)) return
-  monitors.add(key)
+function stallDurationLabel(seconds: number): string {
+  if (seconds >= 60) return `${Math.round(seconds / 60)} min`
+  return `${seconds}s`
+}
+
+async function notifyParent(ctx: Ctx, worker: WorkerRecord, report: ParsedReport): Promise<void> {
+  if (!worker.parentSessionID) return
+  const body = formatWorkerReport(worker, report)
   try {
-    await ctx.session.wait({ sessionID: worker.sessionID })
-    const messages = await ctx.session.context({ sessionID: worker.sessionID })
+    await ctx.session.synthetic({
+      sessionID: worker.parentSessionID,
+      text: body,
+      description: `feature worker report: ${worker.slug}`,
+      delivery: "steer",
+      metadata: { source: "opencode-workbench", worker: worker.slug, status: worker.status },
+    } as any)
+  } catch {
+    try {
+      await ctx.session.prompt({ sessionID: worker.parentSessionID, text: body })
+    } catch {
+      // Parent session may no longer exist; the stored roster still has the outcome.
+    }
+  }
+}
+
+export async function cancelWorker(
+  ctx: Ctx,
+  input: { slug?: string; sessionID?: string },
+): Promise<{ ok: boolean; content: string; worker?: WorkerRecord }> {
+  const slug = input.slug?.trim()
+  const sessionID = input.sessionID?.trim()
+  if (!slug && !sessionID) return { ok: false, content: "feature_cancel requires `slug` or `session_id`." }
+  const result = await withStorageLock(ctx, async () => {
+    const workers = await readWorkers(ctx)
+    const worker =
+      (slug ? workers[slug] : undefined) ??
+      (sessionID ? Object.values(workers).find((item) => item.sessionID === sessionID) : undefined)
+    if (!worker) {
+      return {
+        ok: false as const,
+        content: slug ? `Unknown worker: ${slug}. Use feature_status to list workers.` : `Unknown worker session: ${sessionID}.`,
+      }
+    }
+    if (worker.status !== "running") {
+      return { ok: false as const, content: `Worker ${worker.slug} is not running (status: ${worker.status}).`, worker }
+    }
+    worker.attemptId = attemptIdOf(worker) + 1
+    worker.status = "cancelled"
+    worker.updatedAt = Date.now()
+    workers[worker.slug] = worker
+    await writeWorkers(ctx, workers)
+    return { ok: true as const, worker }
+  })
+  if (!result.ok || !result.worker) return result
+  stopMonitor(ctx, result.worker.slug)
+  let interrupted = false
+  if (result.worker.sessionID) {
+    try {
+      await ctx.session.interrupt({ sessionID: result.worker.sessionID, resume: false })
+      interrupted = true
+    } catch {
+      // Best effort: the worker record is already cancelled and its slot is free.
+    }
+  }
+  return {
+    ok: true,
+    content: `Cancelled worker ${result.worker.slug} (session ${result.worker.sessionID ?? "none"}) on ${result.worker.branch}${interrupted ? "; interrupted its session." : "."}`,
+    worker: result.worker,
+  }
+}
+
+export async function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: string, expectedAttemptId?: number): Promise<void> {
+  const registration = await withStorageLock(ctx, async () => {
+    const workers = await readWorkers(ctx)
+    const worker = workers[slug]
+    if (!worker?.sessionID) return undefined
+    if (worker.status !== "running") return undefined
+    const attemptId = attemptIdOf(worker)
+    if (expectedAttemptId !== undefined && attemptId !== expectedAttemptId) return undefined
+    const state = stateFor(ctx)
+    const existing = state.monitors.get(slug)
+    if (existing) {
+      if (existing.attemptId === attemptId) return undefined
+      state.monitors.delete(slug)
+      existing.controller.abort()
+    }
+    const handle: MonitorHandle = { slug, sessionID: worker.sessionID, attemptId, controller: new AbortController() }
+    state.monitors.set(slug, handle)
+    return { handle, worker, initialActivity: workerActivityOf(worker) }
+  })
+  if (!registration) return
+  const { handle, worker, initialActivity } = registration
+  const { sessionID, attemptId, controller } = handle
+  const signal = controller.signal
+  const state = stateFor(ctx)
+  const timeoutSec = config.feature.workerStallTimeoutSec
+  const timeoutMs = timeoutSec * 1000
+  const pollMs = Math.max(25, Math.min(1_000, Math.floor(timeoutMs / 5)))
+  let lastActivityAt = initialActivity
+  const hotStart = state.hotActivity.get(sessionID)
+  if (hotStart !== undefined && hotStart > lastActivityAt) lastActivityAt = hotStart
+
+  type WaitOutcome = { kind: "resolved" } | { kind: "rejected"; error: unknown }
+  const waitState: { outcome?: WaitOutcome } = {}
+  const waitPromise = Promise.resolve()
+    .then(() => ctx.session.wait({ sessionID }))
+    .then(
+      (): WaitOutcome => ({ kind: "resolved" }),
+      (error): WaitOutcome => ({ kind: "rejected", error }),
+    )
+  const waitSignal = waitPromise.then((outcome) => {
+    waitState.outcome = outcome
+    return outcome
+  })
+
+  let stalled = false
+  let outcome: WaitOutcome | undefined
+  try {
+    for (;;) {
+      if (signal.aborted) return
+      if (waitState.outcome) {
+        outcome = waitState.outcome
+        break
+      }
+      try {
+        const session = await ctx.session.get({ sessionID })
+        const updated = sessionUpdatedAt(session)
+        if (updated !== undefined && updated > lastActivityAt) {
+          lastActivityAt = updated
+          await persistActivity(ctx, sessionID, updated).catch(() => {})
+        }
+      } catch {
+        // A failed get is not proof of staleness; hooks still count and timeout remains the backstop.
+      }
+      const hot = state.hotActivity.get(sessionID)
+      if (hot !== undefined && hot > lastActivityAt) lastActivityAt = hot
+      if (signal.aborted) return
+      if (waitState.outcome) {
+        outcome = waitState.outcome
+        break
+      }
+      const now = Date.now()
+      const hotAfter = state.hotActivity.get(sessionID)
+      if (hotAfter !== undefined && hotAfter > lastActivityAt) lastActivityAt = hotAfter
+      if (now - lastActivityAt >= timeoutMs) {
+        stalled = true
+        break
+      }
+      await Promise.race([sleep(pollMs, signal), waitSignal])
+    }
+    if (signal.aborted) return
+    if (stalled) {
+      const last = Math.max(lastActivityAt, state.hotActivity.get(sessionID) ?? 0)
+      const logDir = worker.logDir || defaultLogDir(slug)
+      const duration = stallDurationLabel(timeoutSec)
+      const message = `Worker ${slug} stalled: no activity for ${duration} (session ${sessionID}). Its session was interrupted to free the worker slot. Worktree: ${worker.worktree}. Run log: ${logDir}. Inspect the worktree and log, then resume with feature_send.`
+      const finalized = await transitionAttempt(ctx, slug, attemptId, (current) => {
+        current.status = "stalled"
+        current.report = message
+        current.lastActivityAt = Math.max(current.lastActivityAt ?? 0, last)
+        current.logDir = current.logDir || logDir
+      })
+      if (!finalized) return
+      try {
+        await ctx.session.interrupt({ sessionID, resume: false })
+      } catch {
+        // Best effort: the worker is already marked stalled and its slot is free.
+      }
+      await notifyParent(ctx, finalized, { kind: "unknown", fields: {}, raw: message })
+      return
+    }
+    if (outcome?.kind === "rejected") {
+      const error = outcome.error
+      await transitionAttempt(ctx, slug, attemptId, (current) => {
+        current.status = "failed"
+        current.report = `Worker monitor failed: ${errorText(error)}`
+        current.lastActivityAt = Date.now()
+      })
+      return
+    }
+    if (outcome?.kind !== "resolved") return
+    const messages = await ctx.session.context({ sessionID })
     const assistant = extractLastAssistant(messages)
     const text = assistant?.text ?? ""
     const report = parseReport(text)
-    const latest = (await readWorkers(ctx))[slug]
-    if (!latest) return
-    latest.updatedAt = Date.now()
     let model = "unknown"
     if (assistant?.model) {
       const parsed = parseModel(assistant.model)
       if (parsed) model = modelLabel(parsed)
     }
-    latest.model = model
-    latest.report = text
+    const current = (await readWorkers(ctx))[slug]
+    if (!current || current.status !== "running" || attemptIdOf(current) !== attemptId) return
+    let gate: GateResult | undefined
     if (report.kind === "DONE") {
-      const gate = await runGate({
-        worktree: latest.worktree,
-        branch: latest.branch,
-        base: latest.base,
-        verify: latest.verify,
+      gate = await runGate({
+        worktree: current.worktree,
+        branch: current.branch,
+        base: current.base,
+        verify: current.verify,
         timeoutSec: config.feature.gateTimeoutSec,
       })
-      latest.gate = gate
-      latest.status = gate.status === "FAIL" ? "failed" : "done"
-    } else if (report.kind === "NEEDS-ANSWER") {
-      latest.status = "needs-answer"
-      latest.lastQuestion = report.fields.question ?? report.raw
-    } else {
-      latest.status = "failed"
     }
-    workers[slug] = latest
-    await writeWorkers(ctx, workers)
-    const body = formatWorkerReport(latest, report)
-    if (latest.parentSessionID) {
-      try {
-        await ctx.session.synthetic({
-          sessionID: latest.parentSessionID,
-          text: body,
-          description: `feature worker report: ${slug}`,
-          delivery: "steer",
-          metadata: { source: "opencode-workbench", worker: slug, status: latest.status },
-        } as any)
-      } catch {
-        try {
-          await ctx.session.prompt({ sessionID: latest.parentSessionID, text: body })
-        } catch {
-          // Parent session may no longer exist; the stored roster still has the outcome.
-        }
+    const finalized = await transitionAttempt(ctx, slug, attemptId, (latest) => {
+      latest.model = model
+      latest.report = text
+      latest.lastActivityAt = Math.max(latest.lastActivityAt ?? 0, Date.now())
+      if (gate) {
+        latest.gate = gate
+        latest.status = gate.status === "FAIL" ? "failed" : "done"
+      } else if (report.kind === "NEEDS-ANSWER") {
+        latest.status = "needs-answer"
+        latest.lastQuestion = report.fields.question ?? report.raw
+      } else {
+        latest.status = "failed"
       }
-    }
+    })
+    if (!finalized) return
+    await notifyParent(ctx, finalized, report)
   } catch (error) {
-    const latest = (await readWorkers(ctx))[slug]
-    if (latest) {
-      latest.status = "failed"
-      latest.report = `Worker monitor failed: ${errorText(error)}`
-      latest.updatedAt = Date.now()
-      workers[slug] = latest
-      await writeWorkers(ctx, workers)
+    if (!signal.aborted) {
+      await transitionAttempt(ctx, slug, attemptId, (current) => {
+        current.status = "failed"
+        current.report = `Worker monitor failed: ${errorText(error)}`
+        current.lastActivityAt = Date.now()
+      })
     }
   } finally {
-    monitors.delete(key)
+    const currentState = contextStates.get(ctx)
+    if (currentState && currentState.monitors.get(slug) === handle) currentState.monitors.delete(slug)
   }
 }
 
 export function formatWorkerReport(worker: WorkerRecord, report: ParsedReport): string {
+  const activityAt = workerActivityTime(worker)
   const lines = [
     `[feature worker report: ${worker.slug}]`,
     `status: ${worker.status}`,
     `tier: ${worker.tier}`,
     `branch: ${worker.branch}`,
     `worktree: ${worker.worktree}`,
+    `log path: ${workerLogCell(worker)}`,
+    `last activity: ${formatActivityAge(activityAt)}${activityAt !== undefined ? ` (${new Date(activityAt).toISOString()})` : ""}`,
     `model actually used: ${worker.model ?? "unknown"}`,
   ]
   if (worker.gate) lines.push(`gate: ${worker.gate.summary}`)
@@ -600,15 +972,31 @@ export function formatWorkerReport(worker: WorkerRecord, report: ParsedReport): 
 
 export async function statusWorkers(ctx: Ctx): Promise<WorkerRecord[]> {
   const workers = await readWorkers(ctx)
-  return Object.values(workers).sort((a, b) => b.updatedAt - a.updatedAt)
+  const state = contextStates.get(ctx)
+  const merged = Object.values(workers).map((worker) => {
+    const copy = { ...worker }
+    if (copy.status === "running" && copy.sessionID) {
+      const hot = state?.hotActivity.get(copy.sessionID)
+      if (typeof hot === "number" && hot > (copy.lastActivityAt ?? 0)) {
+        copy.lastActivityAt = hot
+        if (hot > copy.updatedAt) copy.updatedAt = hot
+      }
+    }
+    return copy
+  })
+  return merged.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-export function formatRoster(workers: WorkerRecord[]): string {
+export function formatRoster(workers: WorkerRecord[], stallTimeoutSec = 1_200, now = Date.now()): string {
   if (workers.length === 0) return "No feature workers have been dispatched yet."
-  const lines = ["| Worker | Tier | Branch | Status |", "| --- | --- | --- | --- |"]
+  const lines = [
+    "| Worker | Tier | Branch | Status | Last activity | Log |",
+    "| --- | --- | --- | --- | --- | --- |",
+  ]
   for (const worker of workers) {
-    const gate = worker.gate ? ` (gate ${worker.gate.status})` : ""
-    lines.push(`| \`${worker.slug}\` | ${worker.tier} | \`${worker.branch}\` | ${worker.status}${gate} |`)
+    const status = workerStatusCell(worker, stallTimeoutSec, now)
+    const age = formatActivityAge(workerActivityTime(worker), now)
+    lines.push(`| \`${worker.slug}\` | ${worker.tier} | \`${worker.branch}\` | ${status} | ${age} | ${workerLogCell(worker)} |`)
   }
   return lines.join("\n")
 }
@@ -617,6 +1005,7 @@ export async function gateWorker(ctx: Ctx, config: WorkbenchConfig, slug: string
   const workers = await readWorkers(ctx)
   const worker = workers[slug]
   if (!worker) return `Unknown worker: ${slug}. Use feature_status to list workers.`
+  const attemptId = attemptIdOf(worker)
   const gate = await runGate({
     worktree: worker.worktree,
     branch: worker.branch,
@@ -624,9 +1013,15 @@ export async function gateWorker(ctx: Ctx, config: WorkbenchConfig, slug: string
     verify: verifyOverride ?? worker.verify,
     timeoutSec: config.feature.gateTimeoutSec,
   })
-  worker.gate = gate
-  worker.updatedAt = Date.now()
-  workers[slug] = worker
-  await writeWorkers(ctx, workers)
+  await withStorageLock(ctx, async () => {
+    const currentWorkers = await readWorkers(ctx)
+    const current = currentWorkers[slug]
+    if (!current) return
+    if (attemptIdOf(current) !== attemptId) return
+    current.gate = gate
+    current.updatedAt = Date.now()
+    currentWorkers[slug] = current
+    await writeWorkers(ctx, currentWorkers)
+  })
   return gate.summary
 }

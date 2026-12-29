@@ -5,6 +5,9 @@ import path from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 import plugin from "../index.js"
+import { normalizeConfig } from "../config.js"
+import { activeMonitorCount } from "../feature.js"
+import { agentSpecs, buildWorkerPrompt } from "../prompts.js"
 
 interface FakeState {
   agents: Map<string, any>
@@ -19,9 +22,17 @@ interface FakeState {
   prompts: Array<{ sessionID: string; text: string }>
   synthetic: any[]
   created: any[]
+  interrupts: any[]
 }
 
-function makeFakeCtx(directory: string, options: Record<string, unknown>, state: FakeState, behavior?: { failModels?: string[] }) {
+interface FakeBehavior {
+  failModels?: string[]
+  wait?: (input: any) => Promise<any>
+  interrupt?: (input: any) => Promise<any>
+  sessionGet?: (input: any, session: any) => any
+}
+
+function makeFakeCtx(directory: string, options: Record<string, unknown>, state: FakeState, behavior?: FakeBehavior) {
   let seq = 0
   const registration = { dispose: async () => {} }
   const ctx: any = {
@@ -103,9 +114,10 @@ function makeFakeCtx(directory: string, options: Record<string, unknown>, state:
         state.created.push(session)
         return session
       },
-      get: async ({ sessionID }: any) => {
-        const session = state.sessions.get(sessionID)
-        if (!session) throw new Error(`session not found: ${sessionID}`)
+      get: async (input: any) => {
+        const session = state.sessions.get(input?.sessionID)
+        if (!session) throw new Error(`session not found: ${input?.sessionID}`)
+        if (behavior?.sessionGet) return behavior.sessionGet(input, session)
         return session
       },
       prompt: async ({ sessionID, text }: any) => {
@@ -144,7 +156,14 @@ function makeFakeCtx(directory: string, options: Record<string, unknown>, state:
           ])
         }
       },
-      wait: async () => {},
+      wait: async (input: any) => {
+        if (behavior?.wait) return behavior.wait(input)
+      },
+      interrupt: async (input: any) => {
+        state.interrupts.push(input)
+        if (behavior?.interrupt) return behavior.interrupt(input)
+        return { interrupted: true }
+      },
       context: async ({ sessionID }: any) => state.messages.get(sessionID) ?? [],
       synthetic: async (input: any) => {
         state.synthetic.push(input)
@@ -159,7 +178,12 @@ function makeFakeCtx(directory: string, options: Record<string, unknown>, state:
   return ctx
 }
 
-async function load(options: Record<string, unknown>, directory: string, behavior?: { failModels?: string[] }) {
+async function load(
+  options: Record<string, unknown>,
+  directory: string,
+  behavior?: FakeBehavior,
+  seed?: (state: FakeState) => void | Promise<void>,
+) {
   const state: FakeState = {
     agents: new Map(),
     skills: [],
@@ -173,10 +197,40 @@ async function load(options: Record<string, unknown>, directory: string, behavio
     prompts: [],
     synthetic: [],
     created: [],
+    interrupts: [],
   }
+  if (seed) await seed(state)
   const ctx = makeFakeCtx(directory, options, state, behavior)
-  await plugin.setup(ctx)
-  return { state, ctx }
+  const dispose = await plugin.setup(ctx)
+  return { state, ctx, dispose: typeof dispose === "function" ? dispose : async () => {} }
+}
+
+function deferred() {
+  let resolve!: () => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<void>((res, rej) => {
+    resolve = () => res()
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function deferredWaitBehavior() {
+  const waits: Array<ReturnType<typeof deferred>> = []
+  const behavior: FakeBehavior = {
+    wait: () => {
+      const next = deferred()
+      waits.push(next)
+      return next.promise
+    },
+  }
+  return { waits, behavior }
+}
+
+async function cleanupWorktrees(state: FakeState): Promise<void> {
+  for (const session of state.created) {
+    if (session.location?.directory) await fs.rm(session.location.directory, { recursive: true, force: true })
+  }
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -245,16 +299,18 @@ test("plugin registers feature workers, advisor, commands, tools and the ICM ski
       await fs.access(path.join(skillDir, relative))
     }
 
-    for (const name of ["workbench_advisor", "feature_dispatch", "feature_send", "feature_status", "feature_gate", "workbench_status"]) {
+    for (const name of ["workbench_advisor", "feature_dispatch", "feature_send", "feature_cancel", "feature_status", "feature_gate", "workbench_status"]) {
       assert.ok(state.tools.has(name), `missing tool ${name}`)
     }
-    for (const name of ["feature", "feature-status", "feature-gate", "advisor", "advisor-review-plan", "advisor-status", "advisor-health", "icm"]) {
+    for (const name of ["feature", "feature-status", "feature-cancel", "feature-gate", "advisor", "advisor-review-plan", "advisor-status", "advisor-health", "icm"]) {
       assert.ok(state.commands.has(name), `missing command ${name}`)
     }
     assert.ok(state.hooks.context)
     assert.ok(state.hooks.prompt)
+    assert.ok(state.hooks["experimental.step"])
     assert.ok(state.hooks["experimental.idle"])
     assert.equal(state.hooks.compaction, undefined)
+    assert.ok(state.toolHooks["execute.before"])
     assert.ok(state.toolHooks["execute.after"])
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
@@ -368,7 +424,9 @@ test("feature_dispatch creates a worktree, runs a worker report and the gate, th
     assert.ok(notice.text.includes("GATE: PASS crew/demo"))
     assert.ok(notice.text.includes("model actually used: alpha/worker#high"))
     const status = await state.tools.get("feature_status").execute({}, { signal: new AbortController().signal })
+    assert.ok(status.content.includes("| Worker | Tier | Branch | Status | Last activity | Log |"))
     assert.ok(status.content.includes("| `demo` | opus | `crew/demo` | done (gate PASS) |"))
+    assert.ok(status.content.includes(path.join("opencode-workbench", "runs", "demo")))
     const outside = await state.tools.get("feature_dispatch").execute(
       { slug: "outside", brief: "x" },
       { sessionID: "parent_outside", signal: new AbortController().signal },
@@ -642,6 +700,408 @@ test("stop audit claims the hold atomically across concurrent idle deliveries", 
     assert.equal(state.synthetic.length, 1)
     assert.equal(state.synthetic[0].sessionID, "s_race")
   } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test("config validates workerStallTimeoutSec, its alias and bounds", () => {
+  assert.equal(normalizeConfig({}).feature.workerStallTimeoutSec, 1200)
+  assert.equal(normalizeConfig({ feature: { workerStallTimeoutSec: 30 } }).feature.workerStallTimeoutSec, 30)
+  assert.equal(normalizeConfig({ feature: { workerTimeoutSec: 45 } }).feature.workerStallTimeoutSec, 45)
+  assert.equal(normalizeConfig({ feature: { workerTimeoutSec: 45, workerStallTimeoutSec: 60 } }).feature.workerStallTimeoutSec, 60)
+  assert.equal(normalizeConfig({ feature: { workerStallTimeoutSec: 0 } }).feature.workerStallTimeoutSec, 1)
+  assert.equal(normalizeConfig({ feature: { workerStallTimeoutSec: 1_000_000 } }).feature.workerStallTimeoutSec, 86400)
+})
+
+test("worker system and dispatch prompts require early incremental commits", () => {
+  const config = normalizeConfig({})
+  for (const id of ["feature-builder", "feature-builder-sonnet", "feature-builder-deep"]) {
+    const spec = agentSpecs(config).find((item) => item.id === id)
+    assert.ok(spec, `missing ${id}`)
+    assert.match(spec.system, /commit as soon as/i)
+    assert.match(spec.system, /milestone/i)
+    assert.match(spec.system, /before running long/i)
+    assert.match(spec.system, /worktree must be clean|worktree clean/i)
+  }
+  const prompt = buildWorkerPrompt({
+    slug: "inc",
+    branch: "crew/inc",
+    base: "main",
+    worktree: "/wt/inc",
+    tier: "opus",
+    brief: "Incremental commits",
+    verify: "npm test",
+    logDir: "/tmp/logs/inc",
+  })
+  assert.match(prompt, /commit as soon as/i)
+  assert.match(prompt, /milestone/i)
+  assert.match(prompt, /before running long/i)
+})
+
+test("stalled worker reports once, interrupts its session and frees its slot", async () => {
+  const dir = await makeGitRepo()
+  const { behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load({ feature: { maxWorkers: 1, workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    const dispatch = state.tools.get("feature_dispatch")
+    const first = await dispatch.execute(
+      { slug: "stallme", brief: "Stall this worker", verify: "node check.mjs" },
+      { sessionID: "parent_stall", signal: new AbortController().signal },
+    )
+    assert.ok(first.content.includes("Dispatched stallme"))
+    const blocked = await dispatch.execute(
+      { slug: "blocked", brief: "Blocked by maxWorkers" },
+      { sessionID: "parent_stall", signal: new AbortController().signal },
+    )
+    assert.ok(blocked.content.includes("Too many running"))
+    const workerSession = state.created.find((session) => session.agent === "feature-builder")
+    assert.ok(workerSession)
+    await waitFor(() => state.synthetic.length > 0, 5000)
+    assert.equal(state.synthetic.length, 1)
+    const notice = state.synthetic[0]
+    assert.equal(notice.sessionID, "parent_stall")
+    assert.ok(notice.text.includes("no activity for 1s"))
+    assert.ok(notice.text.includes(workerSession.location.directory))
+    assert.ok(notice.text.includes(path.join("opencode-workbench", "runs", "stallme")))
+    assert.ok(notice.text.includes("last activity:"))
+    assert.ok(notice.text.includes("log path:"))
+    assert.equal(state.interrupts.length, 1)
+    assert.equal(state.interrupts[0].sessionID, workerSession.id)
+    assert.equal(state.interrupts[0].resume, false)
+    const stored = (state.storage.get("workbench:workers") as any).stallme
+    assert.equal(stored.status, "stalled")
+    assert.equal(stored.attemptId, 1)
+    assert.equal(typeof stored.lastActivityAt, "number")
+    assert.equal(stored.logDir, path.join(os.tmpdir(), "opencode-workbench", "runs", "stallme"))
+    const second = await dispatch.execute(
+      { slug: "second", brief: "Slot is free now" },
+      { sessionID: "parent_stall", signal: new AbortController().signal },
+    )
+    assert.ok(second.content.includes("Dispatched second"))
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("tool hook activity prevents false stall, but a tool still in flight at timeout counts as stalled", async () => {
+  const dir = await makeGitRepo()
+  const { behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load({ feature: { workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "active", brief: "Activity check", verify: "node check.mjs" },
+      { sessionID: "parent_active", signal: new AbortController().signal },
+    )
+    const workerSession = state.created.find((session) => session.agent === "feature-builder")
+    assert.ok(workerSession)
+    await sleep(450)
+    await state.toolHooks["execute.before"]({
+      tool: "shell",
+      input: { command: "sleep 999" },
+      sessionID: workerSession.id,
+      agent: "feature-builder",
+    })
+    await sleep(700)
+    let stored = (state.storage.get("workbench:workers") as any).active
+    assert.equal(stored.status, "running")
+    assert.equal(state.synthetic.length, 0)
+    // No execute.after: the tool is still in flight, so it gets no infinite exemption.
+    await waitFor(() => (state.storage.get("workbench:workers") as any).active?.status === "stalled", 3000)
+    stored = (state.storage.get("workbench:workers") as any).active
+    assert.equal(stored.status, "stalled")
+    assert.equal(state.synthetic.length, 1)
+    assert.equal(state.interrupts.length, 1)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("session.get time.updated polling prevents a false stall", async () => {
+  const dir = await makeGitRepo()
+  const { behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load({ feature: { workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "polled", brief: "Polling check", verify: "node check.mjs" },
+      { sessionID: "parent_polled", signal: new AbortController().signal },
+    )
+    const workerSession = state.created.find((session) => session.agent === "feature-builder")
+    assert.ok(workerSession)
+    await sleep(500)
+    const updatedAt = Date.now()
+    const session = state.sessions.get(workerSession.id)
+    session.time = { created: updatedAt - 10_000, updated: updatedAt }
+    await sleep(700)
+    let stored = (state.storage.get("workbench:workers") as any).polled
+    assert.equal(stored.status, "running")
+    assert.equal(state.synthetic.length, 0)
+    assert.ok(stored.lastActivityAt >= updatedAt)
+    await waitFor(() => (state.storage.get("workbench:workers") as any).polled?.status === "stalled", 3000)
+    stored = (state.storage.get("workbench:workers") as any).polled
+    assert.equal(stored.status, "stalled")
+    assert.equal(state.synthetic.length, 1)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("late wait resolution after stall does not clobber state or double-report, and feature_send resumes", async () => {
+  const dir = await makeGitRepo()
+  const { waits, behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load({ feature: { workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "resume-stall", brief: "Resume after stall", verify: "node check.mjs" },
+      { sessionID: "parent_rs", signal: new AbortController().signal },
+    )
+    await waitFor(() => state.synthetic.length === 1, 5000)
+    let stored = (state.storage.get("workbench:workers") as any)["resume-stall"]
+    assert.equal(stored.status, "stalled")
+    assert.equal(stored.attemptId, 1)
+    waits[0].resolve()
+    await sleep(150)
+    stored = (state.storage.get("workbench:workers") as any)["resume-stall"]
+    assert.equal(stored.status, "stalled")
+    assert.equal(stored.attemptId, 1)
+    assert.equal(state.synthetic.length, 1)
+    const resumed = await state.tools.get("feature_send").execute(
+      { slug: "resume-stall", message: "Continue after stall" },
+      { sessionID: "parent_rs", signal: new AbortController().signal },
+    )
+    assert.ok(resumed.content.includes("Resumed worker resume-stall"))
+    stored = (state.storage.get("workbench:workers") as any)["resume-stall"]
+    assert.equal(stored.status, "running")
+    assert.equal(stored.attemptId, 2)
+    await waitFor(() => waits.length >= 2, 1000)
+    waits[1].resolve()
+    await waitFor(() => state.synthetic.length === 2, 3000)
+    stored = (state.storage.get("workbench:workers") as any)["resume-stall"]
+    assert.equal(stored.status, "done")
+    assert.equal(stored.attemptId, 2)
+    assert.equal(state.synthetic.length, 2)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("feature_cancel atomically cancels, interrupts and late wait no-ops; feature_send resumes after cancel", async () => {
+  const dir = await makeGitRepo()
+  const { waits, behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load({ feature: { workerStallTimeoutSec: 30, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "cancelme", brief: "Cancel this", verify: "node check.mjs" },
+      { sessionID: "parent_cancel", signal: new AbortController().signal },
+    )
+    const workerSession = state.created.find((session) => session.agent === "feature-builder")
+    assert.ok(workerSession)
+    const cancelled = await state.tools.get("feature_cancel").execute(
+      { session_id: workerSession.id },
+      { signal: new AbortController().signal },
+    )
+    assert.ok(cancelled.content.includes("Cancelled worker cancelme"))
+    let stored = (state.storage.get("workbench:workers") as any).cancelme
+    assert.equal(stored.status, "cancelled")
+    assert.equal(stored.attemptId, 2)
+    assert.equal(state.interrupts.length, 1)
+    assert.equal(state.interrupts[0].sessionID, workerSession.id)
+    assert.equal(state.interrupts[0].resume, false)
+    const again = await state.tools.get("feature_cancel").execute(
+      { slug: "cancelme" },
+      { signal: new AbortController().signal },
+    )
+    assert.ok(again.content.includes("not running"))
+    assert.equal(state.interrupts.length, 1)
+    const resumed = await state.tools.get("feature_send").execute(
+      { slug: "cancelme", message: "Try again" },
+      { sessionID: "parent_cancel", signal: new AbortController().signal },
+    )
+    assert.ok(resumed.content.includes("Resumed worker cancelme"))
+    stored = (state.storage.get("workbench:workers") as any).cancelme
+    assert.equal(stored.status, "running")
+    assert.equal(stored.attemptId, 3)
+    await waitFor(() => waits.length >= 2, 1000)
+    // The cancelled attempt's wait resolving late must not clobber the new running attempt.
+    waits[0].resolve()
+    await sleep(150)
+    stored = (state.storage.get("workbench:workers") as any).cancelme
+    assert.equal(stored.status, "running")
+    assert.equal(stored.attemptId, 3)
+    assert.equal(state.synthetic.length, 0)
+    waits[1].resolve()
+    await waitFor(() => state.synthetic.length === 1, 3000)
+    stored = (state.storage.get("workbench:workers") as any).cancelme
+    assert.equal(stored.status, "done")
+    assert.equal(stored.attemptId, 3)
+    assert.equal(state.synthetic.length, 1)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("legacy running worker without new fields migrates activity fallback and is monitored", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-legacy-"))
+  const now = Date.now()
+  const { behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load(
+    { feature: { workerStallTimeoutSec: 1 } },
+    dir,
+    behavior,
+    (seeded) => {
+      seeded.sessions.set("ses_legacy", { id: "ses_legacy", location: { directory: dir } })
+      seeded.storage.set("workbench:workers", {
+        legacy: {
+          slug: "legacy",
+          branch: "crew/legacy",
+          base: "main",
+          worktree: dir,
+          sessionID: "ses_legacy",
+          parentSessionID: "parent_legacy",
+          tier: "opus",
+          agent: "feature-builder",
+          status: "running",
+          createdAt: now - 10_000,
+          updatedAt: now,
+        },
+      })
+    },
+  )
+  try {
+    await sleep(500)
+    let stored = (state.storage.get("workbench:workers") as any).legacy
+    assert.equal(stored.status, "running")
+    assert.equal(state.synthetic.length, 0)
+    const status = await state.tools.get("feature_status").execute({}, { signal: new AbortController().signal })
+    assert.ok(status.content.includes("| `legacy` | opus | `crew/legacy` | running |"))
+    await waitFor(() => state.synthetic.length === 1, 4000)
+    stored = (state.storage.get("workbench:workers") as any).legacy
+    assert.equal(stored.status, "stalled")
+    assert.equal(typeof stored.lastActivityAt, "number")
+    assert.equal(stored.logDir, path.join(os.tmpdir(), "opencode-workbench", "runs", "legacy"))
+    assert.equal(state.interrupts.length, 1)
+    assert.equal(state.interrupts[0].resume, false)
+  } finally {
+    await dispose()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("status surfaces show activity age, stale marker, log path and worker stall timeout", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-workbench-status-"))
+  const now = Date.now()
+  const { state } = await load({ feature: { workerStallTimeoutSec: 60 } }, dir, undefined, (seeded) => {
+    seeded.storage.set("workbench:workers", {
+      stale: {
+        slug: "stale",
+        branch: "crew/stale",
+        base: "main",
+        worktree: "/wt/stale",
+        parentSessionID: "",
+        tier: "opus",
+        agent: "feature-builder",
+        status: "running",
+        createdAt: now - 700_000,
+        updatedAt: now - 600_000,
+        lastActivityAt: now - 600_000,
+        attemptId: 1,
+        logDir: "/tmp/opencode-workbench/runs/stale",
+      },
+      older: {
+        slug: "older",
+        branch: "crew/older",
+        base: "main",
+        worktree: "/wt/older",
+        parentSessionID: "",
+        tier: "sonnet",
+        agent: "feature-builder-sonnet",
+        status: "done",
+        createdAt: now - 100_000,
+        updatedAt: now - 90_000,
+      },
+    })
+  })
+  try {
+    const status = await state.tools.get("feature_status").execute({}, { signal: new AbortController().signal })
+    assert.ok(status.content.includes("| Worker | Tier | Branch | Status | Last activity | Log |"))
+    assert.ok(status.content.includes("10m ago"))
+    assert.ok(status.content.includes("running (STALE)"))
+    assert.ok(status.content.includes("/tmp/opencode-workbench/runs/stale"))
+    assert.ok(status.content.includes("1m ago"))
+    assert.ok(status.content.includes("(none)"))
+    const workbench = await state.tools.get("workbench_status").execute({}, { signal: new AbortController().signal })
+    assert.ok(workbench.content.includes("| Worker | Tier | Branch | Status | Last activity | Log |"))
+    assert.ok(workbench.content.includes("running (STALE)"))
+    assert.ok(workbench.content.includes("/tmp/opencode-workbench/runs/stale"))
+    assert.ok(workbench.content.includes("worker stall timeout 60s"))
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("wait errors mark the worker failed without stalling", async () => {
+  const dir = await makeGitRepo()
+  const { state, dispose } = await load(
+    { feature: { workerStallTimeoutSec: 30, gateTimeoutSec: 10 } },
+    dir,
+    {
+      wait: async () => {
+        throw new Error("wait boom")
+      },
+    },
+  )
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "waitfail", brief: "Wait failure", verify: "node check.mjs" },
+      { sessionID: "parent_waitfail", signal: new AbortController().signal },
+    )
+    await waitFor(() => (state.storage.get("workbench:workers") as any).waitfail?.status === "failed", 2000)
+    const stored = (state.storage.get("workbench:workers") as any).waitfail
+    assert.equal(stored.status, "failed")
+    assert.ok(stored.report.includes("Worker monitor failed: wait boom"))
+    assert.equal(state.synthetic.length, 0)
+    assert.equal(state.interrupts.length, 0)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("plugin cleanup stops active monitors", async () => {
+  const dir = await makeGitRepo()
+  const { waits, behavior } = deferredWaitBehavior()
+  const { state, ctx, dispose } = await load({ feature: { workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "cleanupme", brief: "Cleanup check", verify: "node check.mjs" },
+      { sessionID: "parent_cleanup", signal: new AbortController().signal },
+    )
+    await waitFor(() => activeMonitorCount(ctx) === 1, 1000)
+    await dispose()
+    assert.equal(activeMonitorCount(ctx), 0)
+    await sleep(1300)
+    let stored = (state.storage.get("workbench:workers") as any).cleanupme
+    assert.equal(stored.status, "running")
+    assert.equal(state.synthetic.length, 0)
+    assert.equal(state.interrupts.length, 0)
+    waits[0].resolve()
+    await sleep(150)
+    stored = (state.storage.get("workbench:workers") as any).cleanupme
+    assert.equal(stored.status, "running")
+  } finally {
+    await cleanupWorktrees(state)
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
