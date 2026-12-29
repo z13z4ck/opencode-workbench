@@ -30,6 +30,7 @@ interface FakeBehavior {
   wait?: (input: any) => Promise<any>
   interrupt?: (input: any) => Promise<any>
   sessionGet?: (input: any, session: any) => any
+  context?: (input: any) => any
 }
 
 function makeFakeCtx(directory: string, options: Record<string, unknown>, state: FakeState, behavior?: FakeBehavior) {
@@ -164,7 +165,10 @@ function makeFakeCtx(directory: string, options: Record<string, unknown>, state:
         if (behavior?.interrupt) return behavior.interrupt(input)
         return { interrupted: true }
       },
-      context: async ({ sessionID }: any) => state.messages.get(sessionID) ?? [],
+      context: async (input: any) => {
+        if (behavior?.context) return behavior.context(input)
+        return state.messages.get(input?.sessionID) ?? []
+      },
       synthetic: async (input: any) => {
         state.synthetic.push(input)
         return { id: "inbox_synthetic" }
@@ -210,6 +214,16 @@ function deferred() {
   let reject!: (reason?: unknown) => void
   const promise = new Promise<void>((res, rej) => {
     resolve = () => res()
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+function deferredValue<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
     reject = rej
   })
   return { promise, resolve, reject }
@@ -872,6 +886,15 @@ test("late wait resolution after stall does not clobber state or double-report, 
     assert.equal(stored.status, "stalled")
     assert.equal(stored.attemptId, 1)
     assert.equal(state.synthetic.length, 1)
+    const seededWorkers = state.storage.get("workbench:workers") as any
+    seededWorkers["resume-stall"] = {
+      ...seededWorkers["resume-stall"],
+      gate: { status: "FAIL", summary: "old gate" },
+      report: "old report",
+      lastQuestion: "old question",
+      model: "old/model",
+    }
+    state.storage.set("workbench:workers", seededWorkers)
     const resumed = await state.tools.get("feature_send").execute(
       { slug: "resume-stall", message: "Continue after stall" },
       { sessionID: "parent_rs", signal: new AbortController().signal },
@@ -880,6 +903,10 @@ test("late wait resolution after stall does not clobber state or double-report, 
     stored = (state.storage.get("workbench:workers") as any)["resume-stall"]
     assert.equal(stored.status, "running")
     assert.equal(stored.attemptId, 2)
+    assert.equal(stored.gate, undefined)
+    assert.equal(stored.report, undefined)
+    assert.equal(stored.lastQuestion, undefined)
+    assert.equal(stored.model, undefined)
     await waitFor(() => waits.length >= 2, 1000)
     waits[1].resolve()
     await waitFor(() => state.synthetic.length === 2, 3000)
@@ -944,6 +971,83 @@ test("feature_cancel atomically cancels, interrupts and late wait no-ops; featur
     assert.equal(stored.status, "done")
     assert.equal(stored.attemptId, 3)
     assert.equal(state.synthetic.length, 1)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("feature_send enforces maxWorkers for non-running workers and can resume once a slot frees", async () => {
+  const dir = await makeGitRepo()
+  const { behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load({ feature: { maxWorkers: 1, workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    const dispatch = state.tools.get("feature_dispatch")
+    await dispatch.execute({ slug: "slota", brief: "First", verify: "node check.mjs" }, { sessionID: "parent_slot", signal: new AbortController().signal })
+    await waitFor(() => state.synthetic.length === 1, 5000)
+    assert.equal((state.storage.get("workbench:workers") as any).slota.status, "stalled")
+    const second = await dispatch.execute({ slug: "slotb", brief: "Second" }, { sessionID: "parent_slot", signal: new AbortController().signal })
+    assert.ok(second.content.includes("Dispatched slotb"))
+    const blocked = await state.tools.get("feature_send").execute(
+      { slug: "slota", message: "Resume A" },
+      { sessionID: "parent_slot", signal: new AbortController().signal },
+    )
+    assert.ok(blocked.content.includes("Too many running"))
+    assert.equal((state.storage.get("workbench:workers") as any).slota.status, "stalled")
+    const cancelled = await state.tools.get("feature_cancel").execute(
+      { slug: "slotb" },
+      { signal: new AbortController().signal },
+    )
+    assert.ok(cancelled.content.includes("Cancelled worker slotb"))
+    const resumed = await state.tools.get("feature_send").execute(
+      { slug: "slota", message: "Resume A now" },
+      { sessionID: "parent_slot", signal: new AbortController().signal },
+    )
+    assert.ok(resumed.content.includes("Resumed worker slota"))
+    const stored = (state.storage.get("workbench:workers") as any).slota
+    assert.equal(stored.status, "running")
+    assert.equal(stored.attemptId, 2)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("resume waits for a pending cancel interrupt before prompting the new attempt", async () => {
+  const dir = await makeGitRepo()
+  const { waits, behavior } = deferredWaitBehavior()
+  const interruptGate = deferred()
+  behavior.interrupt = () => interruptGate.promise
+  const { state, dispose } = await load({ feature: { workerStallTimeoutSec: 30, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "interruptrace", brief: "Cancel race", verify: "node check.mjs" },
+      { sessionID: "parent_race", signal: new AbortController().signal },
+    )
+    const cancelPromise = state.tools.get("feature_cancel").execute(
+      { slug: "interruptrace" },
+      { signal: new AbortController().signal },
+    )
+    await waitFor(() => state.interrupts.length === 1, 1000)
+    const resumePromise = state.tools.get("feature_send").execute(
+      { slug: "interruptrace", message: "Resume after interrupt" },
+      { sessionID: "parent_race", signal: new AbortController().signal },
+    )
+    await sleep(100)
+    assert.equal((state.storage.get("workbench:workers") as any).interruptrace.status, "cancelled")
+    assert.equal(state.prompts.some((item) => item.text === "Resume after interrupt"), false)
+    interruptGate.resolve()
+    const cancelled = await cancelPromise
+    assert.ok(cancelled.content.includes("Cancelled worker interruptrace"))
+    const resumed = await resumePromise
+    assert.ok(resumed.content.includes("Resumed worker interruptrace"))
+    const stored = (state.storage.get("workbench:workers") as any).interruptrace
+    assert.equal(stored.status, "running")
+    assert.equal(stored.attemptId, 3)
+    assert.equal(state.prompts.some((item) => item.text === "Resume after interrupt"), true)
+    await waitFor(() => waits.length >= 2, 1000)
   } finally {
     await dispose()
     await cleanupWorktrees(state)
@@ -1074,6 +1178,46 @@ test("wait errors mark the worker failed without stalling", async () => {
     assert.equal(state.interrupts.length, 0)
   } finally {
     await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("plugin cleanup stops a monitor whose wait resolved and context is still pending", async () => {
+  const dir = await makeGitRepo()
+  const contextGate = deferredValue<any>()
+  let contextCalls = 0
+  const { state, dispose } = await load(
+    { feature: { workerStallTimeoutSec: 30, gateTimeoutSec: 10 } },
+    dir,
+    {
+      context: () => {
+        contextCalls += 1
+        return contextGate.promise
+      },
+    },
+  )
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "pendingctx", brief: "Pending context", verify: "node check.mjs" },
+      { sessionID: "parent_ctx", signal: new AbortController().signal },
+    )
+    await waitFor(() => contextCalls === 1, 2000)
+    await dispose()
+    contextGate.resolve([
+      {
+        type: "assistant",
+        agent: "feature-builder",
+        model: { providerID: "test", id: "worker" },
+        content: [{ type: "text", text: "DONE\nbranch: crew/pendingctx\nchanged: x\nverified: ok\nadvisor: not consulted\nopen: none" }],
+      },
+    ])
+    await sleep(150)
+    const stored = (state.storage.get("workbench:workers") as any).pendingctx
+    assert.equal(stored.status, "running")
+    assert.equal(state.synthetic.length, 0)
+    assert.equal(state.interrupts.length, 0)
+  } finally {
     await cleanupWorktrees(state)
     await fs.rm(dir, { recursive: true, force: true })
   }
