@@ -6,7 +6,7 @@
 
 An OpenCode V2 plugin that ports the useful parts of [claude-plugins](https://github.com/z13z4ck/claude-plugins) for OpenCode: **background feature workers in isolated worktrees**, a **fresh-context advisor** with policy and report gating, and the **ICM Architect skill**.
 
-> Status: early `0.1.3`. Targets OpenCode `2.6.x`.
+> Status: early `0.1.4`. Targets OpenCode `2.6.x`.
 
 ## Install
 
