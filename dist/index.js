@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { Plugin, Skill } from "@opencode/plugin";
 import { consultAdvisor } from "./advisor.js";
 import { normalizeConfig } from "./config.js";
-import { cancelWorker, claimStopAudit, clearAuditNudged, disposeMonitors, dispatchFeature, formatRoster, gateWorker, monitorWorker, readStats, readWorkers, recordEdit, recordWorkerActivity, statusWorkers, unreviewedEdits, } from "./feature.js";
+import { cancelWorker, claimStopAudit, clearAuditNudged, disposeMonitors, dispatchFeature, formatRoster, gateWorker, monitorWorker, readStats, readWorkers, recordEdit, recordWorkerActivity, recordWorkerToolActivity, statusWorkers, unreviewedEdits, } from "./feature.js";
 import { advisorAgentModel, workerModel } from "./models.js";
 import { COMMANDS, agentSpecs, buildPolicyInjection, buildStatusText, buildStopAuditMessage } from "./prompts.js";
 function permissionsFor(access, key) {
@@ -237,9 +237,12 @@ export default Plugin.define({
                                 description: "Worker tier: sonnet (light), opus (default), deep (hard/large/cross-cutting work).",
                             },
                             base: { type: "string", description: "Base branch/ref; defaults to the repository default branch." },
-                            verify: { type: "string", description: "Full verification command the gate re-runs at the branch head." },
+                            verify: {
+                                type: "string",
+                                description: "Full verification command the gate re-runs at the branch head, or 'none exist' when no meaningful check exists.",
+                            },
                         },
-                        required: ["brief"],
+                        required: ["brief", "verify"],
                         additionalProperties: false,
                     },
                     options: { codemode: true },
@@ -356,6 +359,7 @@ export default Plugin.define({
                                 createdAt: worker.createdAt,
                                 ...(worker.lastActivityAt !== undefined ? { lastActivityAt: worker.lastActivityAt } : {}),
                                 ...(worker.logDir ? { logDir: worker.logDir } : {}),
+                                ...(worker.pendingTool ? { pendingTool: worker.pendingTool } : {}),
                             })),
                             unreviewedEdits: edits,
                         }),
@@ -450,11 +454,13 @@ export default Plugin.define({
                 return;
             const sessionID = event.sessionID ? String(event.sessionID) : undefined;
             await recordWorkerActivity(ctx, sessionID);
+            await recordWorkerToolActivity(ctx, sessionID, "start", event);
         });
         await ctx.tool.hook("execute.after", async (event) => {
             if (config.feature.enabled) {
                 const sessionID = event.sessionID ? String(event.sessionID) : undefined;
                 await recordWorkerActivity(ctx, sessionID);
+                await recordWorkerToolActivity(ctx, sessionID, "finish", event);
             }
             if (event.status !== "completed")
                 return;

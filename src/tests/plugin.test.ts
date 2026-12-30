@@ -442,7 +442,7 @@ test("feature_dispatch creates a worktree, runs a worker report and the gate, th
     assert.ok(status.content.includes("| `demo` | opus | `crew/demo` | done (gate PASS) |"))
     assert.ok(status.content.includes(path.join("opencode-workbench", "runs", "demo")))
     const outside = await state.tools.get("feature_dispatch").execute(
-      { slug: "outside", brief: "x" },
+      { slug: "outside", brief: "x", verify: "node check.mjs" },
       { sessionID: "parent_outside", signal: new AbortController().signal },
     )
     assert.ok(outside.content.includes("Dispatched outside"))
@@ -766,7 +766,7 @@ test("stalled worker reports once, interrupts its session and frees its slot", a
     )
     assert.ok(first.content.includes("Dispatched stallme"))
     const blocked = await dispatch.execute(
-      { slug: "blocked", brief: "Blocked by maxWorkers" },
+      { slug: "blocked", brief: "Blocked by maxWorkers", verify: "node check.mjs" },
       { sessionID: "parent_stall", signal: new AbortController().signal },
     )
     assert.ok(blocked.content.includes("Too many running"))
@@ -790,7 +790,7 @@ test("stalled worker reports once, interrupts its session and frees its slot", a
     assert.equal(typeof stored.lastActivityAt, "number")
     assert.equal(stored.logDir, path.join(os.tmpdir(), "opencode-workbench", "runs", "stallme"))
     const second = await dispatch.execute(
-      { slug: "second", brief: "Slot is free now" },
+      { slug: "second", brief: "Slot is free now", verify: "node check.mjs" },
       { sessionID: "parent_stall", signal: new AbortController().signal },
     )
     assert.ok(second.content.includes("Dispatched second"))
@@ -798,6 +798,106 @@ test("stalled worker reports once, interrupts its session and frees its slot", a
     await dispose()
     await cleanupWorktrees(state)
     await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("feature_dispatch requires an explicit verify command or 'none exist'", async () => {
+  const dir = await makeGitRepo()
+  try {
+    const { state } = await load({ feature: { gateTimeoutSec: 10 } }, dir)
+    const tool = state.tools.get("feature_dispatch")
+    const missing = await tool.execute(
+      { slug: "noverify", brief: "No verify" },
+      { sessionID: "parent_noverify", signal: new AbortController().signal },
+    )
+    assert.equal(missing.content.includes("requires verify"), true)
+    assert.equal(state.created.length, 0)
+
+    const explicitNone = await tool.execute(
+      { slug: "noneexist", brief: "No check available", verify: "none exist" },
+      { sessionID: "parent_none", signal: new AbortController().signal },
+    )
+    assert.ok(explicitNone.content.includes("Dispatched noneexist"))
+    await waitFor(() => state.synthetic.length > 0)
+    assert.ok(state.synthetic[0].text.includes("gate skipped"))
+    for (const session of state.created) {
+      if (session.location?.directory) await fs.rm(session.location.directory, { recursive: true, force: true })
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("tool activity is journaled, stall reports name the pending tool, and stalled resume warns against blind retry", async () => {
+  const dir = await makeGitRepo()
+  const { behavior } = deferredWaitBehavior()
+  const { state, dispose } = await load({ feature: { workerStallTimeoutSec: 1, gateTimeoutSec: 10 } }, dir, behavior)
+  try {
+    await state.tools.get("feature_dispatch").execute(
+      { slug: "journal", brief: "Journal tool activity", verify: "node check.mjs" },
+      { sessionID: "parent_journal", signal: new AbortController().signal },
+    )
+    const workerSession = state.created.find((session) => session.agent === "feature-builder")
+    assert.ok(workerSession)
+    const logDir = path.join(os.tmpdir(), "opencode-workbench", "runs", "journal")
+    const activityPath = path.join(logDir, "activity.jsonl")
+
+    await state.toolHooks["execute.before"]({
+      tool: "shell",
+      input: { command: "grep -rn password . | head -80" },
+      sessionID: workerSession.id,
+      agent: "feature-builder",
+    })
+    let stored = (state.storage.get("workbench:workers") as any).journal
+    assert.equal(stored.pendingTool.name, "shell")
+    assert.ok(stored.pendingTool.summary.includes("grep -rn password"))
+    let journal = await fs.readFile(activityPath, "utf8")
+    assert.ok(journal.includes('"phase":"start"'))
+    assert.ok(journal.includes("grep -rn password"))
+
+    await state.toolHooks["execute.after"]({
+      tool: "shell",
+      input: { command: "grep -rn password . | head -80" },
+      status: "error",
+      error: "Command interrupted before it started",
+      sessionID: workerSession.id,
+      agent: "feature-builder",
+    })
+    stored = (state.storage.get("workbench:workers") as any).journal
+    assert.equal(stored.pendingTool, undefined)
+    journal = await fs.readFile(activityPath, "utf8")
+    assert.ok(journal.includes('"phase":"finish"'))
+    assert.ok(journal.includes("Command interrupted"))
+
+    await state.toolHooks["execute.before"]({
+      tool: "shell",
+      input: { command: "while true; do sleep 5; done" },
+      sessionID: workerSession.id,
+      agent: "feature-builder",
+    })
+    await waitFor(() => state.synthetic.length === 1, 5000)
+    const notice = state.synthetic[0]
+    assert.ok(notice.text.includes("Pending tool: shell: while true"))
+    assert.ok(notice.text.includes(`Activity log: ${activityPath}`))
+
+    const status = await state.tools.get("feature_status").execute({}, { signal: new AbortController().signal })
+    assert.ok(status.content.includes("- pending: `journal`: shell: while true"))
+
+    const resumed = await state.tools.get("feature_send").execute(
+      { slug: "journal", message: "Continue the feature" },
+      { sessionID: "parent_journal", signal: new AbortController().signal },
+    )
+    assert.ok(resumed.content.includes("Resumed worker journal"))
+    const resumePrompt = state.prompts.find((item) => item.text.endsWith("Continue the feature"))
+    assert.ok(resumePrompt)
+    assert.ok(resumePrompt.text.includes("Do NOT retry that same call blindly"))
+    assert.ok(resumePrompt.text.includes("while true; do sleep 5; done"))
+    assert.equal((state.storage.get("workbench:workers") as any).journal.pendingTool, undefined)
+  } finally {
+    await dispose()
+    await cleanupWorktrees(state)
+    await fs.rm(dir, { recursive: true, force: true })
+    await fs.rm(path.join(os.tmpdir(), "opencode-workbench", "runs", "journal"), { recursive: true, force: true })
   }
 })
 
@@ -987,7 +1087,7 @@ test("feature_send enforces maxWorkers for non-running workers and can resume on
     await dispatch.execute({ slug: "slota", brief: "First", verify: "node check.mjs" }, { sessionID: "parent_slot", signal: new AbortController().signal })
     await waitFor(() => state.synthetic.length === 1, 5000)
     assert.equal((state.storage.get("workbench:workers") as any).slota.status, "stalled")
-    const second = await dispatch.execute({ slug: "slotb", brief: "Second" }, { sessionID: "parent_slot", signal: new AbortController().signal })
+    const second = await dispatch.execute({ slug: "slotb", brief: "Second", verify: "node check.mjs" }, { sessionID: "parent_slot", signal: new AbortController().signal })
     assert.ok(second.content.includes("Dispatched slotb"))
     const blocked = await state.tools.get("feature_send").execute(
       { slug: "slota", message: "Resume A" },
@@ -1215,7 +1315,7 @@ test("dispatch prompt failure interrupts and removes the created session", async
   )
   try {
     const result = await state.tools.get("feature_dispatch").execute(
-      { slug: "promptfail", brief: "Prompt failure" },
+      { slug: "promptfail", brief: "Prompt failure", verify: "node check.mjs" },
       { sessionID: "parent_promptfail", signal: new AbortController().signal },
     )
     assert.ok(result.content.includes("Could not start worker session"))

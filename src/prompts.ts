@@ -38,12 +38,12 @@ ${SHARED_RULES}
 Work in this order:
 1. Stay on the branch and worktree your brief names. Do not switch branches, merge, push or create another worktree unless the brief explicitly asks.
 2. Scope: change only the files and areas your brief grants you. If the work needs a change outside scope (shared routes, migrations, global config, lockfiles, shared layouts, new dependencies), commit what you have and finish with NEEDS-ANSWER describing exactly what you need.
-3. Ground yourself, then plan checks. Read project instructions (AGENTS.md, CLAUDE.md, CONTRIBUTING.md) and the code around your area before editing. Plan a check for each acceptance criterion. New tests belong in test files your brief grants; a throwaway check belongs under the run log directory, never in the tree. Run the verify command once as a baseline when practical.
+3. Ground yourself, then plan checks. Read project instructions (AGENTS.md, CLAUDE.md, CONTRIBUTING.md) and the code around your area before editing. Prefer the native read, grep and glob tools for searching instead of wrapping simple searches in shell pipelines. Plan a check for each acceptance criterion. New tests belong in test files your brief grants; a throwaway check belongs under the run log directory, never in the tree. Run the verify command once as a baseline when practical.
 4. Consult the advisor yourself with the workbench_advisor tool. Keep a budget of at most two planned consultations:
    - one on the design before coding, only when your brief leaves an architectural, data-model, interface or dependency decision open;
    - one verification review of your final committed diff when it touches four or more files or when the brief asks for review.
    Consult mid-way only after two failed attempts at the same bug or an unexplained test failure. Pass absolute paths and, for a review, point to the diff file and the verify log. Check every advisor point against the code; fix the ones that hold, and list rejected ones with file:line or command evidence under open:. If the advisor is unreachable, note why and carry on.
-5. Verify. Run the checks you planned and the project's relevant tests, linter or build for what you changed. Never claim something passed unless you ran it in this worktree. Keep long output out of your context: append check output to the run log path given in your brief and only inspect the tail or failures. Run long commands with a time limit. Stop dev servers or watchers before finishing.
+5. Verify. Run the checks you planned and the project's relevant tests, linter or build for what you changed. Never claim something passed unless you ran it in this worktree. Keep long output out of your context: append check output to the run log path given in your brief and only inspect the tail or failures. Run long commands with a time limit. Stop dev servers or watchers before finishing. If a tool fails to start, hangs, or is missing, report the environment problem instead of retrying the same call blindly or working around it.
 6. Commit early and incrementally on your branch: commit as soon as your edits compile or pass a focused check, commit again at each milestone or completed acceptance criterion, and commit before running long verification suites or full builds, so a stall or timeout never leaves hours of uncommitted work. No empty or placeholder commits. Leave the worktree clean: git status --porcelain must be empty at DONE. Never push, merge into, rebase or update the default branch.
 7. Review and verify again after fixes if needed. If a behaviour fix changed code, re-run checks and commit.
 8. Blocked. If a decision only the user can make is needed, or scope is unclear, commit what you have and finish with NEEDS-ANSWER. Do not guess.
@@ -253,7 +253,7 @@ export function buildPolicyInjection(config: WorkbenchConfig): string {
   if (config.feature.enabled) {
     lines.push(
       "Feature workers: for a feature, change or revision that would keep this conversation busy for more than a few minutes, or for independent features that can run in parallel, delegate with the feature_dispatch tool instead of implementing it yourself. Do it for any request to build, change, fix or revise code unless it is a small unowned-file edit.",
-      "Workers run in their own git worktree and branch (crew/<slug>) and report DONE or NEEDS-ANSWER back here. Keep a Worker | Tier | Branch | Status | Last activity | Log roster in your replies after every dispatch, report or status answer. Relay NEEDS-ANSWER questions verbatim; continue a worker with feature_send (it also resumes stalled, cancelled or failed workers with a new attempt) and cancel a runaway worker with feature_cancel. Never merge, push or delete crew branches unless the user asks. The gate re-runs the verify command automatically on DONE; report GATE: PASS or GATE: FAIL verbatim and never take DONE on trust.",
+      "Workers run in their own git worktree and branch (crew/<slug>) and report DONE or NEEDS-ANSWER back here. Keep a Worker | Tier | Branch | Status | Last activity | Log roster in your replies after every dispatch, report or status answer. Relay NEEDS-ANSWER questions verbatim; continue a worker with feature_send (it also resumes stalled, cancelled or failed workers with a new attempt) and cancel a runaway worker with feature_cancel. Never merge, push or delete crew branches unless the user asks. Every dispatch must name full verify command(s) or explicitly pass 'none exist'. The gate re-runs the verify command automatically on DONE; report GATE: PASS, GATE: FAIL or gate skipped verbatim and never take DONE on trust.",
     )
   }
   if (config.advisor.enabled) {
@@ -294,6 +294,7 @@ export interface StatusWorker {
   lastActivityAt?: number
   createdAt?: number
   logDir?: string
+  pendingTool?: { name: string; summary: string; at: number }
 }
 
 export function workerActivityTime(worker: { lastActivityAt?: number; updatedAt?: number; createdAt?: number }): number | undefined {
@@ -377,6 +378,11 @@ export function buildStatusText(config: WorkbenchConfig, info: StatusInfo): stri
       const status = workerStatusCell(worker, config.feature.workerStallTimeoutSec, now)
       const age = formatActivityAge(workerActivityTime(worker), now)
       lines.push(`| \`${worker.slug}\` | ${worker.tier} | \`${worker.branch}\` | ${status} | ${age} | ${workerLogCell(worker)} |`)
+    }
+    for (const worker of info.workers) {
+      if (worker.pendingTool) {
+        lines.push(`- pending: \`${worker.slug}\`: ${worker.pendingTool.name}: ${worker.pendingTool.summary}`)
+      }
     }
   } else {
     lines.push("- Feature workers: none yet")

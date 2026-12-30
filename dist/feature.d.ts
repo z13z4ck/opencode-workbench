@@ -29,9 +29,26 @@ export interface WorkerRecord {
     report?: string;
     model?: string;
     lastQuestion?: string;
+    pendingTool?: {
+        name: string;
+        summary: string;
+        at: number;
+    };
 }
 /** Record live activity for a session; hot in memory and throttled to storage. Fail-open for callers. */
 export declare function recordWorkerActivity(ctx: Ctx, sessionID: string | undefined, at?: number): Promise<void>;
+export interface WorkerToolEvent {
+    tool?: unknown;
+    input?: unknown;
+    status?: unknown;
+    error?: unknown;
+}
+export declare function activityLogPath(worker: {
+    logDir?: string;
+    slug: string;
+}): string;
+/** Append one sanitized tool lifecycle entry to the worker's run directory and update its pending tool. Fail-open. */
+export declare function recordWorkerToolActivity(ctx: Ctx, sessionID: string | undefined, phase: "start" | "finish", event?: WorkerToolEvent): Promise<void>;
 export declare function stopMonitor(ctx: Ctx, slug: string): void;
 export declare function disposeMonitors(ctx: Ctx): void;
 export declare function activeMonitorCount(ctx: Ctx): number;

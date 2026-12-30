@@ -45,6 +45,11 @@ export interface StatusWorker {
     lastActivityAt?: number;
     createdAt?: number;
     logDir?: string;
+    pendingTool?: {
+        name: string;
+        summary: string;
+        at: number;
+    };
 }
 export declare function workerActivityTime(worker: {
     lastActivityAt?: number;

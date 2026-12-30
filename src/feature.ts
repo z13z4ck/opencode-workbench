@@ -5,6 +5,7 @@ import path from "node:path"
 import type { WorkbenchConfig } from "./config.js"
 import { modelLabel, parseModel } from "./models.js"
 import { buildWorkerPrompt, formatActivityAge, workerActivityTime, workerLogCell, workerStatusCell } from "./prompts.js"
+import { redactSecrets } from "./redact.js"
 
 type Ctx = any
 
@@ -40,6 +41,7 @@ export interface WorkerRecord {
   report?: string
   model?: string
   lastQuestion?: string
+  pendingTool?: { name: string; summary: string; at: number }
 }
 
 const WORKERS_KEY = "workbench:workers"
@@ -165,6 +167,81 @@ export async function recordWorkerActivity(ctx: Ctx, sessionID: string | undefin
     await persistActivity(ctx, sessionID, at)
   } catch {
     // Activity tracking must never break the host hooks.
+  }
+}
+
+export interface WorkerToolEvent {
+  tool?: unknown
+  input?: unknown
+  status?: unknown
+  error?: unknown
+}
+
+function summarizeToolInput(input: unknown): string {
+  let raw = ""
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const obj = input as Record<string, unknown>
+    const primary = ["command", "cmd", "path", "filePath", "pattern", "query", "url", "description"].find(
+      (key) => typeof obj[key] === "string" && String(obj[key]).trim() !== "",
+    )
+    raw = primary ? String(obj[primary]) : JSON.stringify(obj)
+  } else if (typeof input === "string") {
+    raw = input
+  } else if (input !== undefined) {
+    raw = String(input)
+  }
+  const redacted = redactSecrets(raw).text.replace(/\s+/g, " ").trim()
+  return redacted.length > 400 ? `${redacted.slice(0, 397)}...` : redacted
+}
+
+export function activityLogPath(worker: { logDir?: string; slug: string }): string {
+  return path.join(worker.logDir?.trim() || defaultLogDir(worker.slug), "activity.jsonl")
+}
+
+/** Append one sanitized tool lifecycle entry to the worker's run directory and update its pending tool. Fail-open. */
+export async function recordWorkerToolActivity(
+  ctx: Ctx,
+  sessionID: string | undefined,
+  phase: "start" | "finish",
+  event: WorkerToolEvent = {},
+): Promise<void> {
+  if (!sessionID) return
+  const state = stateFor(ctx)
+  if (state.disposed || !state.workerSessions.has(sessionID)) return
+  try {
+    const tool = typeof event.tool === "string" && event.tool.trim() ? event.tool.trim() : "unknown"
+    const at = Date.now()
+    let slug = ""
+    let attemptId = 0
+    let logDir = ""
+    let summary = ""
+    await withStorageLock(ctx, async () => {
+      const workers = await readWorkers(ctx)
+      const worker = Object.values(workers).find((item) => item.sessionID === sessionID && item.status === "running")
+      if (!worker) return
+      slug = worker.slug
+      attemptId = attemptIdOf(worker)
+      logDir = worker.logDir?.trim() || defaultLogDir(worker.slug)
+      if (phase === "start") {
+        summary = summarizeToolInput(event.input)
+        worker.pendingTool = { name: tool, summary, at }
+      } else if (!worker.pendingTool || worker.pendingTool.name === tool) {
+        summary = worker.pendingTool?.summary ?? ""
+        delete worker.pendingTool
+      }
+      worker.updatedAt = Math.max(worker.updatedAt ?? 0, at)
+      workers[worker.slug] = worker
+      await writeWorkers(ctx, workers)
+    })
+    if (!slug) return
+    const entry: Record<string, unknown> = { at, slug, attempt: attemptId, phase, tool }
+    if (summary) entry.input = summary
+    if (phase === "finish" && event.status !== undefined) entry.status = String(event.status)
+    if (phase === "finish" && event.error !== undefined) entry.error = summarizeToolInput(event.error)
+    await fs.mkdir(logDir, { recursive: true })
+    await fs.appendFile(activityLogPath({ logDir, slug }), `${JSON.stringify(entry)}\n`, "utf8")
+  } catch {
+    // Activity journaling must never break tool execution or hooks.
   }
 }
 
@@ -640,6 +717,8 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
             return { kind: "full" as const, running }
           }
         }
+        const wasStalled = current.status === "stalled"
+        const pendingTool = current.pendingTool
         current.attemptId = attemptIdOf(current) + 1
         current.status = "running"
         current.updatedAt = now
@@ -649,12 +728,13 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
         delete current.report
         delete current.lastQuestion
         delete current.model
+        delete current.pendingTool
         currentWorkers[current.slug] = current
         await writeWorkers(ctx, currentWorkers)
         const state = stateFor(ctx)
         state.hotActivity.set(current.sessionID, now)
         state.workerSessions.add(current.sessionID)
-        return { kind: "ok" as const, worker: current }
+        return { kind: "ok" as const, worker: current, wasStalled, pendingTool }
       })
       if (outcome.kind === "missing") return { ok: false, content: `Worker ${existing.slug} no longer exists.` }
       if (outcome.kind === "full") {
@@ -664,9 +744,20 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
         }
       }
       const resumed = outcome.worker
+      let resumeText = text
+      if (outcome.wasStalled) {
+        const recovery = ["[opencode-workbench recovery] Your previous attempt stalled and its session was interrupted."]
+        if (outcome.pendingTool) {
+          recovery.push(
+            `The last tool call in flight was ${outcome.pendingTool.name}: ${outcome.pendingTool.summary}. Do NOT retry that same call blindly; use a different approach first (prefer native read/grep/glob tools instead of the same shell pipeline).`,
+          )
+        }
+        recovery.push("Check the committed worktree state first and do not redo committed work.", "")
+        resumeText = `${recovery.join("\n")}${text}`
+      }
       stopMonitor(ctx, resumed.slug)
       try {
-        await ctx.session.prompt({ sessionID: resumed.sessionID!, text })
+        await ctx.session.prompt({ sessionID: resumed.sessionID!, text: resumeText })
       } catch (error) {
         await transitionAttempt(ctx, resumed.slug, attemptIdOf(resumed), (worker) => {
           worker.status = "failed"
@@ -686,6 +777,15 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
 
   const brief = (input.brief ?? input.message ?? "").trim()
   if (!brief) return { ok: false, content: "feature_dispatch requires a self-contained brief." }
+  const verifyRaw = (input.verify ?? "").trim()
+  if (!verifyRaw) {
+    return {
+      ok: false,
+      content:
+        "feature_dispatch requires verify: pass the full verification command the gate should re-run, or 'none exist' when no meaningful check exists.",
+    }
+  }
+  const verify = /^none exist$/i.test(verifyRaw) ? undefined : verifyRaw
   const slug = slugify(input.slug ?? brief.split(/\s+/).slice(0, 5).join(" "))
   if (workers[slug]) return { ok: false, content: `Worker slug ${slug} already exists; pass a different slug or resume it with message.` }
   const active = Object.values(workers).filter((worker) => worker.status === "running").length
@@ -707,7 +807,7 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
   }
   const logDir = defaultLogDir(slug)
   await fs.mkdir(logDir, { recursive: true })
-  const prompt = buildWorkerPrompt({ slug, branch, base, worktree, tier, brief, verify: input.verify, logDir })
+  const prompt = buildWorkerPrompt({ slug, branch, base, worktree, tier, brief, verify, logDir })
   let session: any
   try {
     const model = workerModelFromConfig(config, tier)
@@ -753,7 +853,7 @@ export async function dispatchFeature(ctx: Ctx, config: WorkbenchConfig, callerS
     attemptId: 1,
     lastActivityAt: now,
     logDir,
-    ...(input.verify?.trim() ? { verify: input.verify.trim() } : {}),
+    ...(verify ? { verify } : {}),
   }
   const registered = await withStorageLock(ctx, async () => {
     const state = stateFor(ctx)
@@ -986,7 +1086,10 @@ export async function monitorWorker(ctx: Ctx, config: WorkbenchConfig, slug: str
         const last = Math.max(lastActivityAt, state.hotActivity.get(sessionID) ?? 0)
         const logDir = worker.logDir || defaultLogDir(slug)
         const duration = stallDurationLabel(timeoutSec)
-        const message = `Worker ${slug} stalled: no activity for ${duration} (session ${sessionID}). Its session was interrupted to free the worker slot. Worktree: ${worker.worktree}. Run log: ${logDir}. Inspect the worktree and log, then resume with feature_send.`
+        const currentWorker = (await readWorkers(ctx))[slug]
+        const pending = currentWorker?.pendingTool
+        const pendingLine = pending ? ` Pending tool: ${pending.name}: ${pending.summary}.` : ""
+        const message = `Worker ${slug} stalled: no activity for ${duration} (session ${sessionID}). Its session was interrupted to free the worker slot.${pendingLine} Worktree: ${worker.worktree}. Activity log: ${activityLogPath({ logDir, slug })}. Run log: ${logDir}. Inspect the worktree and log, then resume with feature_send.`
         const finalized = await transitionAttempt(ctx, slug, attemptId, (current) => {
           current.status = "stalled"
           current.report = message
@@ -1082,6 +1185,8 @@ export function formatWorkerReport(worker: WorkerRecord, report: ParsedReport): 
     `model actually used: ${worker.model ?? "unknown"}`,
   ]
   if (worker.gate) lines.push(`gate: ${worker.gate.summary}`)
+  if (worker.pendingTool) lines.push(`pending tool: ${worker.pendingTool.name}: ${worker.pendingTool.summary}`)
+  lines.push(`activity log: ${activityLogPath(worker)}`)
   if (report.kind === "NEEDS-ANSWER") {
     lines.push(`question: ${report.fields.question ?? report.raw}`)
     if (report.fields.options) lines.push(`options: ${report.fields.options}`)
@@ -1121,6 +1226,13 @@ export function formatRoster(workers: WorkerRecord[], stallTimeoutSec = 1_200, n
     const status = workerStatusCell(worker, stallTimeoutSec, now)
     const age = formatActivityAge(workerActivityTime(worker), now)
     lines.push(`| \`${worker.slug}\` | ${worker.tier} | \`${worker.branch}\` | ${status} | ${age} | ${workerLogCell(worker)} |`)
+  }
+  const pending = workers.filter((worker) => worker.pendingTool)
+  if (pending.length > 0) {
+    lines.push("")
+    for (const worker of pending) {
+      lines.push(`- pending: \`${worker.slug}\`: ${worker.pendingTool!.name}: ${worker.pendingTool!.summary}`)
+    }
   }
   return lines.join("\n")
 }
